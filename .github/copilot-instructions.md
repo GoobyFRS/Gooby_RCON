@@ -19,6 +19,15 @@ python -m pip install -r requirements.txt
 venv\Scripts\python -m PyInstaller --onefile --windowed --name Gooby_RCON --icon=icon.ico app.py
 ```
 
+**Branch flow:**
+
+```text
+feature branch -> nightly -> main
+```
+
+Feature work targets `nightly`. Weekly promotion PRs move reviewed changes
+from `nightly` to `main`; releases run only from `main`.
+
 RCON is expected to run inside a trusted network such as Tailscale. Do not
 treat network location as a replacement for input validation or safe secret
 handling.

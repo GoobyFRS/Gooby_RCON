@@ -23,3 +23,16 @@ venv\Scripts\python -m PyInstaller --onefile --windowed --name Gooby_RCON --icon
 If PyInstaller fails with `WinError 5` or `Access is denied`, close any running `Gooby_RCON.exe` and delete the existing file in the `dist` folder before rebuilding.
 
 ![Demo](assets/gooby_rcon.webp)
+
+## Branch and Release Flow
+
+Development follows a controlled promotion path:
+
+```text
+feature branch -> nightly -> main
+```
+
+- Feature branches merge into `nightly` through pull requests.
+- A weekly workflow opens a `nightly` to `main` promotion pull request.
+- Releases are built and published only after changes reach `main`.
+- `main` is the release branch; do not merge feature work directly into it.
