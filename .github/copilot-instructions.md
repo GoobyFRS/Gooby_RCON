@@ -16,7 +16,7 @@ python -m pip install -r requirements.txt
 **Build:**
 
 ```powershell
-venv\Scripts\python -m PyInstaller --onefile --windowed --name Gooby_RCON --icon=icon.ico app.py
+venv\Scripts\python -m PyInstaller --onefile --windowed --name Gooby_RCON --icon assets/icon.ico --add-data "assets/icon.ico;assets" app.py
 ```
 
 **Branch flow:**
@@ -27,6 +27,19 @@ feature branch -> nightly -> main
 
 Feature work targets `nightly`. Weekly promotion PRs move reviewed changes
 from `nightly` to `main`; releases run only from `main`.
+
+## Minecraft guidance
+
+- Treat Minecraft Java Edition as the primary RCON target.
+- Preserve compatibility with Source Engine RCON servers.
+- Current GoobyPack-MC context targets Minecraft 1.21.11 and includes
+  VanillaTweaks features, Waystones, and Balm.
+- Treat modded-server commands and behavior as version- and installation-
+  dependent; never assume those mods are installed on every server.
+- Prefer server-agnostic RCON behavior unless a feature explicitly targets a
+  documented Minecraft or mod version.
+- Keep command text, server responses, and credentials separate; never log
+  passwords or assume a command is safe without validating its inputs.
 
 RCON is expected to run inside a trusted network such as Tailscale. Do not
 treat network location as a replacement for input validation or safe secret
