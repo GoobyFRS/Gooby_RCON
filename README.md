@@ -2,9 +2,9 @@
 
 Gooby_RCON is a lightweight desktop client for connecting to a game server over the Source-style RCON protocol. It gives you a clean console-style interface for sending commands, reading server output, and managing a server without opening the full server GUI.
 
-**Current Version:** 0.9.4
+**Current Version:** 0.9.5
 
-**Build Date:** 2026.08.15
+**Build Date:** 2026.12.14
 
 ## Project Setup
 

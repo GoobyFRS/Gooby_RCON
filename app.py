@@ -13,8 +13,9 @@ import webbrowser
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from typing import Callable
 
-BUILDID = str("0.9.4")
+BUILDID = str("0.9.5")
 WIKI_LINK = str("https://github.com/GoobyFRS/Gooby_RCON/wiki")
 ISSUES_LINK = str("https://github.com/GoobyFRS/Gooby_RCON/issues")
 APP_ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
@@ -166,37 +167,68 @@ DEFAULT_SETTINGS = {
     "session_name": "My Session",
     "password":     "",
 }
+MAX_SESSIONS = 5
 
-def load_settings() -> dict:
-    """Load app settings from the stable config file path."""
+
+def _normalize_settings(data: dict, session_name: str | None = None) -> dict:
+    """Return one connection profile with supported defaults."""
+    normalized = dict(DEFAULT_SETTINGS)
+    for key, value in data.items():
+        if key == "username" and "session_name" not in data:
+            normalized["session_name"] = value
+        elif key in normalized:
+            normalized[key] = value
+
+    if session_name is not None:
+        normalized["session_name"] = session_name
+    if not normalized.get("session_name"):
+        normalized["session_name"] = DEFAULT_SETTINGS["session_name"]
+    return normalized
+
+
+def load_sessions() -> tuple[list[dict], int]:
+    """Load saved connection profiles and the active profile index."""
     if SETTINGS_FILE.exists():
         try:
             with open(SETTINGS_FILE, "r", encoding="utf-8") as file_handle:
                 data = json.load(file_handle)
                 if not isinstance(data, dict):
-                    return dict(DEFAULT_SETTINGS)
+                    return [dict(DEFAULT_SETTINGS)], 0
 
-                normalized = dict(DEFAULT_SETTINGS)
-                for key, value in data.items():
-                    if key == "username" and "session_name" not in data:
-                        normalized["session_name"] = value
-                    else:
-                        normalized[key] = value
+                raw_sessions = data.get("sessions")
+                if isinstance(raw_sessions, list):
+                    sessions = [
+                        _normalize_settings(item)
+                        for item in raw_sessions[:MAX_SESSIONS]
+                        if isinstance(item, dict)
+                    ]
+                else:
+                    sessions = [_normalize_settings(data)]
 
-                if not normalized.get("session_name"):
-                    normalized["session_name"] = DEFAULT_SETTINGS["session_name"]
+                if not sessions:
+                    sessions = [dict(DEFAULT_SETTINGS)]
+
+                active_index = data.get("active_session", 0)
+                if not isinstance(active_index, int):
+                    active_index = 0
+                active_index = max(0, min(active_index, len(sessions) - 1))
 
                 log.debug(f"Settings loaded from {SETTINGS_FILE}")
-                return normalized
+                return sessions, active_index
         except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
             log.warning(f"Could not load settings: {exc}")
-    return dict(DEFAULT_SETTINGS)
+    return [dict(DEFAULT_SETTINGS)], 0
 
-def save_settings(settings: dict) -> None:
-    """Persist settings to disk in a stable location."""
+
+def save_sessions(sessions: list[dict], active_index: int) -> None:
+    """Persist connection profiles and the active profile index."""
     try:
         with open(SETTINGS_FILE, "w", encoding="utf-8") as file_handle:
-            json.dump(settings, file_handle, indent=2)
+            json.dump(
+                {"sessions": sessions[:MAX_SESSIONS], "active_session": active_index},
+                file_handle,
+                indent=2,
+            )
         log.debug(f"Settings saved to {SETTINGS_FILE}")
     except OSError as exc:
         log.error(f"Could not save settings: {exc}")
@@ -217,6 +249,150 @@ MC_INPUT_BG  = "#111111"       # command input bg
 FONT_CONSOLE = ("Courier New", 10)
 FONT_UI      = ("Segoe UI", 10) if sys.platform == "win32" else ("DejaVu Sans", 10)
 FONT_BOLD    = ("Segoe UI", 10, "bold") if sys.platform == "win32" else ("DejaVu Sans", 10, "bold")
+
+
+class SessionPickerDialog(tk.Toplevel):
+    """Display saved connection profiles and their edit controls."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        sessions: list[dict],
+        active_index: int,
+        on_select: Callable[[int], bool],
+        on_edit: Callable[[int], None],
+    ):
+        """Create a picker for up to five connection profiles."""
+        super().__init__(parent)
+        self.title("Select Session")
+        self.resizable(False, False)
+        self.configure(bg=MC_PANEL)
+        self.grab_set()
+
+        self._sessions = sessions
+        self._active_index = active_index
+        self._on_select = on_select
+        self._on_edit = on_edit
+
+        tk.Label(
+            self,
+            text="Select RCON Session",
+            bg=MC_PANEL,
+            fg=MC_GOLD,
+            font=(*FONT_BOLD[:2], "bold"),
+        ).pack(pady=(14, 8), padx=14)
+
+        self._rows_frame = tk.Frame(self, bg=MC_PANEL)
+        self._rows_frame.pack(fill="x", padx=12)
+        self._build_rows()
+
+        tk.Button(
+            self,
+            text="Close",
+            command=self.destroy,
+            bg=MC_BORDER,
+            fg=MC_TEXT,
+            activebackground="#555",
+            font=FONT_UI,
+            relief="flat",
+            padx=18,
+            pady=4,
+            cursor="hand2",
+        ).pack(pady=(10, 14))
+
+        self._center(parent)
+
+    def _build_rows(self) -> None:
+        """Build the five session rows."""
+        for child in self._rows_frame.winfo_children():
+            child.destroy()
+
+        for session_index in range(MAX_SESSIONS):
+            has_session = session_index < len(self._sessions)
+            session = (
+                self._sessions[session_index]
+                if has_session
+                else _normalize_settings({}, f"Session {session_index + 1}")
+            )
+            row_frame = tk.Frame(self._rows_frame, bg=MC_PANEL)
+            row_frame.pack(fill="x", pady=3)
+
+            icon_color = MC_GREEN if session_index == self._active_index else MC_GRAY
+            tk.Button(
+                row_frame,
+                text="●",
+                command=lambda index=session_index: self._select(index),
+                bg=MC_PANEL,
+                fg=icon_color,
+                activebackground=MC_PANEL,
+                activeforeground=icon_color,
+                font=FONT_BOLD,
+                width=2,
+                relief="flat",
+                borderwidth=0,
+                highlightthickness=0,
+                padx=0,
+                pady=0,
+                cursor="hand2",
+            ).pack(side="left", padx=(0, 6))
+
+            tk.Button(
+                row_frame,
+                text=session["session_name"] if has_session else "Empty Session",
+                command=lambda index=session_index: self._select(index),
+                bg=MC_INPUT_BG,
+                fg=MC_TEXT,
+                activebackground=MC_GREEN,
+                activeforeground="#000",
+                anchor="w",
+                font=FONT_UI,
+                relief="flat",
+                width=25,
+                padx=10,
+                pady=5,
+                cursor="hand2",
+            ).pack(side="left", fill="x", expand=True)
+
+            tk.Button(
+                row_frame,
+                text="✎",
+                command=lambda index=session_index: self._on_edit(index),
+                bg=MC_PANEL,
+                fg=MC_GOLD,
+                activebackground=MC_BORDER,
+                activeforeground=MC_GOLD,
+                font=FONT_BOLD,
+                relief="flat",
+                width=3,
+                padx=4,
+                pady=4,
+                cursor="hand2",
+            ).pack(side="right", padx=(6, 0))
+
+    def _select(self, session_index: int) -> None:
+        """Select a saved profile or edit an unused slot."""
+        if session_index >= len(self._sessions):
+            self._on_edit(session_index)
+            return
+        if self._on_select(session_index):
+            self.destroy()
+
+    def update_session(self, session_index: int, settings: dict) -> None:
+        """Update a profile row after editing."""
+        while len(self._sessions) <= session_index:
+            self._sessions.append(
+                _normalize_settings({}, f"Session {len(self._sessions) + 1}")
+            )
+        self._sessions[session_index] = settings
+        self._build_rows()
+
+    def _center(self, parent: tk.Misc) -> None:
+        """Center the dialog over its parent window."""
+        self.update_idletasks()
+        center_x = parent.winfo_x() + (parent.winfo_width() - self.winfo_width()) // 2
+        center_y = parent.winfo_y() + (parent.winfo_height() - self.winfo_height()) // 2
+        self.geometry(f"+{center_x}+{center_y}")
+
 
 class OptionsDialog(tk.Toplevel):
     """Modal dialog for configuring a connection profile."""
@@ -345,7 +521,8 @@ class GoobyRCON(tk.Tk):
         self._set_window_icon()
         self._protocol_on_delete()
 
-        self._settings = load_settings()
+        self._sessions, self._active_session_index = load_sessions()
+        self._settings = self._sessions[self._active_session_index]
         self._rcon: RCONClient | None = None
         self._connected = False
         self._ui_queue: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -507,14 +684,54 @@ class GoobyRCON(tk.Tk):
         self._cmd_entry.focus_set()
 
     # ── Options/Settings Dialog
-    def _open_options(self):
-        """Open the connection settings dialog and save changes."""
-        def on_save(new_settings):
-            self._settings = new_settings
-            save_settings(new_settings)
-            self._log_to_console("Settings saved.\n", color=MC_GOLD)
+    def _open_options(self) -> None:
+        """Open the saved session picker."""
+        picker = SessionPickerDialog(
+            self,
+            self._sessions,
+            self._active_session_index,
+            self._select_session,
+            lambda session_index: self._edit_session(session_index, picker),
+        )
 
-        OptionsDialog(self, self._settings, on_save)
+    def _select_session(self, session_index: int) -> bool:
+        """Activate a saved session and return whether the picker may close."""
+        if self._connected:
+            messagebox.showerror(
+                "Connected",
+                "Disconnect before changing sessions.",
+                parent=self,
+            )
+            return False
+
+        self._active_session_index = session_index
+        self._settings = self._sessions[session_index]
+        save_sessions(self._sessions, self._active_session_index)
+        self._log_to_console(
+            f"Selected session: {self._settings['session_name']}\n",
+            color=MC_GOLD,
+        )
+        return True
+
+    def _edit_session(
+        self,
+        session_index: int,
+        picker: SessionPickerDialog,
+    ) -> None:
+        """Open the editor for one saved or unused session slot."""
+        if session_index < len(self._sessions):
+            settings = self._sessions[session_index]
+        else:
+            settings = _normalize_settings({}, f"Session {session_index + 1}")
+
+        def on_save(new_settings: dict) -> None:
+            picker.update_session(session_index, new_settings)
+            save_sessions(self._sessions, self._active_session_index)
+            if session_index == self._active_session_index:
+                self._settings = new_settings
+            self._log_to_console("Session saved.\n", color=MC_GOLD)
+
+        OptionsDialog(picker, settings, on_save)
     # ── Connection Management
     def _toggle_connection(self):
         """Connect or disconnect based on the current connection state."""
