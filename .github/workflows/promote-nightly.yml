@@ -1,0 +1,61 @@
+name: Promote Nightly
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  create-promotion-pr:
+    name: Open nightly promotion PR
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out nightly
+        uses: actions/checkout@v4
+        with:
+          ref: nightly
+          fetch-depth: 0
+
+      - name: Create promotion PR when changes exist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          git fetch origin main nightly
+          if git diff --quiet origin/main...origin/nightly; then
+            echo "nightly has no changes to promote."
+            exit 0
+          fi
+
+          existing_pr=$(gh pr list \
+            --base main \
+            --head nightly \
+            --state open \
+            --json number \
+            --jq '.[0].number // empty')
+          if [ -n "$existing_pr" ]; then
+            echo "Promotion PR #$existing_pr already exists."
+            exit 0
+          fi
+
+          gh pr create \
+            --base main \
+            --head nightly \
+            --title "Promote nightly to main" \
+            --body "$(cat <<'EOF'
+          ## Summary
+
+          Promote the reviewed `nightly` branch into `main`.
+
+          ## Review checklist
+
+          - Confirm nightly validation passed.
+          - Review the accumulated changes.
+          - Confirm release metadata is correct.
+          - Merge only during the approved weekly release window.
+          EOF
+          )"
