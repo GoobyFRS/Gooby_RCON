@@ -1,6 +1,9 @@
 # Gooby_RCON
 
-Gooby_RCON is a lightweight desktop client for connecting to a game server over the Source-style RCON protocol. It gives you a clean console-style interface for sending commands, reading server output, and managing a server without opening the full server GUI.
+Gooby_RCON is a Minecraft-first desktop client for connecting to Minecraft and
+Source Engine servers over the Source-style RCON protocol. It provides a
+console-style interface for sending commands, reading server output, and
+managing servers without opening the full server GUI.
 
 **Current Version:** 0.9.5
 
@@ -8,21 +11,56 @@ Gooby_RCON is a lightweight desktop client for connecting to a game server over 
 
 ## Project Setup
 
-```pwsh
+Gooby_RCON currently provides a Windows Tkinter GUI.
+
+```powershell
 python -m venv venv
 venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 ```
 
-Execute the following code block to build a PyInstaller .EXE
+Launch the GUI with:
 
-```pwsh
-venv\Scripts\python -m PyInstaller --onefile --windowed --name Gooby_RCON --icon=icon.ico app.py
+```powershell
+venv\Scripts\python app.py
+```
+
+Build the Windows executable with:
+
+```powershell
+venv\Scripts\python -m PyInstaller --onefile --windowed --name Gooby_RCON --icon assets/icon.ico --add-data "assets/icon.ico;assets" app.py
 ```
 
 If PyInstaller fails with `WinError 5` or `Access is denied`, close any running `Gooby_RCON.exe` and delete the existing file in the `dist` folder before rebuilding.
 
 ![Demo](assets/gooby_rcon.webp)
+
+## Sessions
+
+Open **Options > Options...** to open the session picker. Gooby_RCON supports
+up to five saved connection profiles.
+
+- Click a session name or its dot to select it.
+- The active session has a green dot; inactive sessions have gray dots.
+- Click the pencil button to edit a session.
+- Clicking an empty slot opens a new session editor.
+- Session profiles and the active session persist across restarts.
+- Existing single-profile settings migrate when the application saves them.
+
+Passwords are stored in the local settings file used by the application. Do not
+commit, share, or log that file.
+
+## Headless Linux Use
+
+Ubuntu Server and other headless systems are not currently supported by the GUI.
+There is no CLI mode yet; headless terminal support is tracked in
+[issue #20](https://github.com/GoobyFRS/Gooby_RCON/issues/20).
+
+## Network Security
+
+Run RCON inside a trusted private network such as Tailscale. Tailscale reduces
+network exposure but does not replace strong RCON passwords or safe credential
+handling.
 
 ## Branch and Release Flow
 
