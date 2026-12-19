@@ -1,5 +1,6 @@
 """Protocol tests for RCONClient against the in-process FakeRconServer."""
 
+import contextlib
 import select
 import socket
 import struct
@@ -39,6 +40,27 @@ CLOSE_TEST_TIMEOUT_SECONDS = 5.0
 CLOSE_MAX_SECONDS = 1.0
 HANDLER_WAIT_SECONDS = 1.0
 PARTIAL_PACKET_BYTES = 6
+
+
+def record_opened_sockets(client: RCONClient) -> list[socket.socket]:
+    """Record every socket the client opens, so tests can check it after close.
+
+    Args:
+        client: Client whose _open_socket method is wrapped.
+
+    Returns:
+        The list that receives each opened socket, in order.
+    """
+    opened: list[socket.socket] = []
+    open_socket = client._open_socket
+
+    def open_and_record() -> socket.socket:
+        sock = open_socket()
+        opened.append(sock)
+        return sock
+
+    client._open_socket = open_and_record
+    return opened
 
 
 def send_in_chunks(connection: socket.socket, data: bytes) -> None:
@@ -641,6 +663,143 @@ class RCONClientTests(unittest.TestCase):
         self.assertLess(elapsed, CLOSE_MAX_SECONDS)
         self.assertEqual(len(command_errors), 1)
         self.assertFalse(client.connected)
+
+    def test_close_while_idle_closes_socket(self):
+        """close() with no operation running closes the socket at once."""
+
+        def handler(connection: socket.socket) -> None:
+            accept_login(connection)
+
+        with FakeRconServer(handler) as server:
+            client = self._make_client(server.port)
+            opened = record_opened_sockets(client)
+            client.connect()
+            client.close()
+
+        self.assertEqual(opened[0].fileno(), -1)
+
+    def test_close_during_command_closes_socket_when_command_ends(self):
+        """close() during a command only shuts the socket down; the command closes it when it ends."""
+        command_received = threading.Event()
+        release_handler = threading.Event()
+        command_errors: list[Exception] = []
+
+        def handler(connection: socket.socket) -> None:
+            accept_login(connection)
+            read_command(connection)
+            command_received.set()
+            release_handler.wait(HANDLER_WAIT_SECONDS)
+
+        def run_command(client: RCONClient) -> None:
+            try:
+                client.command("list")
+            except RCONConnectionError as exc:
+                command_errors.append(exc)
+
+        with FakeRconServer(handler) as server:
+            client = self._make_client(server.port, timeout=CLOSE_TEST_TIMEOUT_SECONDS)
+            opened = record_opened_sockets(client)
+            client.connect()
+            command_thread = threading.Thread(target=run_command, args=(client,))
+            command_thread.start()
+            self.assertTrue(command_received.wait(TEST_TIMEOUT_SECONDS))
+            client.close()
+            self.assertNotEqual(opened[0].fileno(), -1)
+            command_thread.join(CLOSE_TEST_TIMEOUT_SECONDS)
+            release_handler.set()
+
+        self.assertFalse(command_thread.is_alive())
+        self.assertEqual(len(command_errors), 1)
+        self.assertEqual(opened[0].fileno(), -1)
+
+    def test_failed_login_closes_socket(self):
+        """A login that fails with an auth error leaves its socket closed."""
+
+        def handler(connection: socket.socket) -> None:
+            read_packet(connection)
+            connection.sendall(encode_packet(AUTH_FAIL_ID, PACKET_AUTH_RESPONSE, b""))
+
+        with FakeRconServer(handler) as server:
+            client = self._make_client(server.port)
+            opened = record_opened_sockets(client)
+            with self.assertRaises(RCONAuthError):
+                client.connect()
+
+        self.assertEqual(opened[0].fileno(), -1)
+
+    def test_close_during_command_does_not_affect_newer_connection(self):
+        """Closing an old connection while its command still runs leaves a reconnected client working."""
+        command_received = threading.Event()
+        release_old_handler = threading.Event()
+        command_errors: list[Exception] = []
+
+        def old_handler(connection: socket.socket) -> None:
+            accept_login(connection)
+            read_command(connection)
+            command_received.set()
+            release_old_handler.wait(HANDLER_WAIT_SECONDS)
+
+        def new_handler(connection: socket.socket) -> None:
+            accept_login(connection)
+            command_id, _ = read_command(connection)
+            answer_minecraft_style(connection, command_id, [RESPONSE_TEXT.encode("utf-8")])
+
+        def run_command(client: RCONClient) -> None:
+            try:
+                client.command("list")
+            except RCONConnectionError as exc:
+                command_errors.append(exc)
+
+        with FakeRconServer(old_handler) as old_server:
+            client = self._make_client(old_server.port, timeout=CLOSE_TEST_TIMEOUT_SECONDS)
+            client.connect()
+            command_thread = threading.Thread(target=run_command, args=(client,))
+            command_thread.start()
+            self.assertTrue(command_received.wait(TEST_TIMEOUT_SECONDS))
+            client.close()
+            with FakeRconServer(new_handler) as new_server:
+                client.port = new_server.port
+                opened = record_opened_sockets(client)
+                client.connect()
+                release_old_handler.set()
+                command_thread.join(CLOSE_TEST_TIMEOUT_SECONDS)
+                reply = client.command("list")
+
+        self.assertFalse(command_thread.is_alive())
+        self.assertEqual(len(command_errors), 1)
+        self.assertEqual(reply, RESPONSE_TEXT)
+        self.assertNotEqual(opened[0].fileno(), -1)
+
+    def test_command_queued_behind_close_fails_without_sending(self):
+        """A command waiting for the command lock fails once the client is closed, and sends nothing."""
+        command_errors: list[Exception] = []
+        commands_seen: list[int] = []
+
+        def handler(connection: socket.socket) -> None:
+            accept_login(connection)
+            connection.settimeout(TEST_TIMEOUT_SECONDS)
+            with contextlib.suppress(socket.timeout, ConnectionError):
+                commands_seen.append(read_command(connection)[0])
+
+        def run_command(client: RCONClient) -> None:
+            try:
+                client.command("list")
+            except RCONConnectionError as exc:
+                command_errors.append(exc)
+
+        with FakeRconServer(handler) as server:
+            client = self._make_client(server.port)
+            client.connect()
+            client._lock.acquire()
+            command_thread = threading.Thread(target=run_command, args=(client,))
+            command_thread.start()
+            client.close()
+            client._lock.release()
+            command_thread.join(CLOSE_TEST_TIMEOUT_SECONDS)
+
+        self.assertFalse(command_thread.is_alive())
+        self.assertEqual(len(command_errors), 1)
+        self.assertEqual(commands_seen, [])
 
     def test_close_twice_is_safe(self):
         """Calling close() on an already closed client does nothing and raises nothing."""
