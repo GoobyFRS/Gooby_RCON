@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 import tkinter as tk
-from tkinter import scrolledtext, messagebox
+from tkinter import scrolledtext, messagebox, simpledialog
 import logging
 import queue
 import sys
@@ -35,6 +35,7 @@ MAX_HISTORY_ENTRIES = 200
 MAX_CONSOLE_LINES = 5000
 MAX_UI_MESSAGES = 1000
 MAX_MESSAGES_PER_TICK = 100
+SAVE_PASSWORD_LABEL = "Save password (stored unencrypted on this computer)"
 
 
 def setup_logging() -> logging.Logger:
@@ -134,7 +135,8 @@ class UiMessage:
     """A message from a background thread to the Tkinter main thread.
 
     Attributes:
-        kind: One of connected, connect_failed, response, error or disconnected.
+        kind: One of connected, connect_failed, auth_failed, response, error or
+            disconnected.
         payload: The new client for connected, otherwise display text.
         client: The client that produced a command result. None for connect
             results and for errors raised before any client exists.
@@ -326,6 +328,8 @@ class OptionsDialog(tk.Toplevel):
             font=(*FONT_BOLD[:2], "bold"),
         ).grid(row=0, column=0, columnspan=2, pady=(14, 8), padx=12)
 
+        self._save_password_var = tk.BooleanVar(value=profile.save_password)
+
         for row_index, (label, key, secret) in enumerate(fields, start=1):
             tk.Label(self, text=f"{label}:", bg=MC_PANEL, fg=MC_TEXT, font=FONT_UI).grid(
                 row=row_index,
@@ -353,8 +357,10 @@ class OptionsDialog(tk.Toplevel):
                 font=FONT_CONSOLE,)
             entry.grid(row=row_index, column=1, sticky="w", **pad)
 
+        self._build_save_password_checkbox(len(fields) + 1)
+
         btn_frame = tk.Frame(self, bg=MC_PANEL)
-        btn_frame.grid(row=len(fields) + 1, column=0, columnspan=2, pady=(4, 14))
+        btn_frame.grid(row=len(fields) + 2, column=0, columnspan=2, pady=(4, 14))
 
         tk.Button(
             btn_frame,
@@ -386,6 +392,24 @@ class OptionsDialog(tk.Toplevel):
 
         self._center(parent)
 
+    def _build_save_password_checkbox(self, row: int) -> None:
+        """Add the checkbox that decides whether the password is written to disk.
+
+        Args:
+            row: Grid row for the checkbox.
+        """
+        tk.Checkbutton(
+            self,
+            text=SAVE_PASSWORD_LABEL,
+            variable=self._save_password_var,
+            bg=MC_PANEL,
+            fg=MC_TEXT,
+            selectcolor=MC_INPUT_BG,
+            activebackground=MC_PANEL,
+            activeforeground=MC_TEXT,
+            font=FONT_UI,
+        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=12, pady=(0, 4))
+
     def _save(self) -> None:
         """Validate the edited values and pass a new profile to the callback."""
         host = self._vars["host"].get().strip()
@@ -402,6 +426,7 @@ class OptionsDialog(tk.Toplevel):
             host=host,
             port=port,
             password=self._vars["password"].get(),
+            save_password=self._save_password_var.get(),
         )
         self._on_save(profile)
         self.destroy()
@@ -434,6 +459,7 @@ class GoobyRCON(tk.Tk):
 
         self._sessions, self._active_session_index = load_sessions()
         self._settings: SessionProfile = self._sessions[self._active_session_index]
+        self._password_was_prompted = False
         self._rcon: RCONClient | None = None
         self._command_worker: CommandWorker | None = None
         self._state = ConnectionState.DISCONNECTED
@@ -621,6 +647,7 @@ class GoobyRCON(tk.Tk):
 
         self._active_session_index = session_index
         self._settings = self._sessions[session_index]
+        self._password_was_prompted = False
         self._save_profiles()
         self._log_to_console(
             f"Selected session: {self._settings.session_name}\n",
@@ -661,6 +688,7 @@ class GoobyRCON(tk.Tk):
             picker.update_session(session_index, new_profile)
             if session_index == self._active_session_index:
                 self._settings = new_profile
+                self._password_was_prompted = False
             if self._save_profiles():
                 self._log_to_console("Session saved.\n", color=MC_GOLD)
 
@@ -674,13 +702,19 @@ class GoobyRCON(tk.Tk):
             self._connect()
 
     def _connect(self):
-        """Attempt to establish an RCON connection using the saved settings."""
+        """Attempt to establish an RCON connection using the active profile.
+
+        Asks for the password first if none is in memory. Cancelling, or
+        entering nothing, ends the attempt without an error.
+        """
         host = self._settings.host
         port = self._settings.port
-        password = self._settings.password
 
         if not host:
             messagebox.showerror("Config Error", "No host configured.\nGo to Options → Options.")
+            return
+        password = self._password_for_attempt()
+        if password is None:
             return
 
         self._log_to_console(f"Connecting to {host}:{port}…\n", color=MC_YELLOW)
@@ -691,13 +725,66 @@ class GoobyRCON(tk.Tk):
                 client = RCONClient(host, port, password)
                 client.connect()
                 self._ui_queue.put(UiMessage("connected", client))
-            except (RCONAuthError, RCONConnectionError, RCONError) as exc:
+            except RCONAuthError as exc:
+                self._ui_queue.put(UiMessage("auth_failed", str(exc)))
+            except (RCONConnectionError, RCONError) as exc:
                 self._ui_queue.put(UiMessage("connect_failed", str(exc)))
             except Exception as exc:
                 log.exception("Unexpected error during connect")
                 self._ui_queue.put(UiMessage("connect_failed", f"Unexpected error: {exc}"))
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _password_for_attempt(self) -> str | None:
+        """Return the password for this attempt, asking the user if none is in memory.
+
+        The entered password is kept for the active profile until the app closes.
+        It is written to disk after a successful login, and only if the profile
+        saves passwords. Call from the UI thread only.
+
+        Returns:
+            The password, or None if the user cancelled, entered nothing, or
+            changed the active profile while the prompt was open.
+        """
+        profile = self._settings
+        if profile.password:
+            return profile.password
+        entered = simpledialog.askstring(
+            "RCON Password",
+            f"Password for {profile.session_name}:",
+            show="*",
+            parent=self,
+        )
+        if entered is None or self._settings is not profile:
+            return None
+        if not entered:
+            self._log_to_console("No password entered. Connection not started.\n", color=MC_YELLOW)
+            return None
+        self._remember_password(entered)
+        self._password_was_prompted = True
+        return entered
+
+    def _remember_password(self, password: str) -> None:
+        """Keep a password in memory for the active profile. Call from the UI thread only.
+
+        Args:
+            password: The password to keep, or an empty string to forget it.
+        """
+        self._sessions[self._active_session_index] = self._settings.with_password(password)
+        self._settings = self._sessions[self._active_session_index]
+
+    def _forget_unsaved_password(self) -> None:
+        """Clear the active profile's password if it has not been written to disk."""
+        if self._settings.save_password and not self._password_was_prompted:
+            return
+        self._remember_password("")
+        self._password_was_prompted = False
+
+    def _save_prompted_password(self) -> None:
+        """Write a prompted password to disk if the active profile saves passwords."""
+        if self._password_was_prompted and self._settings.save_password:
+            self._save_profiles()
+        self._password_was_prompted = False
 
     def _disconnect(self):
         """Stop the command worker, close the active RCON session and reset the UI status."""
@@ -727,6 +814,7 @@ class GoobyRCON(tk.Tk):
             f"Connected to {client.host}:{client.port}\n", color=MC_GREEN
         )
         self._cmd_entry.focus_set()
+        self._save_prompted_password()
 
     def _start_command_worker(self, client: RCONClient) -> None:
         """Start the command worker for one connection.
@@ -903,6 +991,12 @@ class GoobyRCON(tk.Tk):
         elif message.kind == "connect_failed":
             self._log_to_console(f"ERROR: {message.payload}\n", color=MC_RED)
             log.error(f"UI error message: {message.payload}")
+            self._set_state(ConnectionState.DISCONNECTED)
+
+        elif message.kind == "auth_failed":
+            self._log_to_console(f"ERROR: {message.payload}\n", color=MC_RED)
+            log.error(f"UI error message: {message.payload}")
+            self._forget_unsaved_password()
             self._set_state(ConnectionState.DISCONNECTED)
 
         elif message.kind == "error":

@@ -8,7 +8,7 @@ import json
 import logging
 import os
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -38,12 +38,15 @@ class SessionProfile:
         host: Server host name or IP address.
         port: RCON port, from MIN_PORT to MAX_PORT.
         password: RCON password, kept exactly as entered. Hidden from repr().
+        save_password: True if the password is written to the settings file.
+            When False, the password is kept in memory only.
     """
 
     session_name: str = DEFAULT_SESSION_NAME
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
     password: str = field(default="", repr=False)
+    save_password: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SessionProfile":
@@ -51,7 +54,8 @@ class SessionProfile:
 
         Missing keys use defaults silently. An invalid value logs a warning that
         names the field but never the value. The old username key is used as the
-        session name when session_name is absent.
+        session name when session_name is absent. A missing save_password means
+        True when a password is stored, so 0.9.5 profiles keep their passwords.
 
         Args:
             data: One session object from the settings file.
@@ -60,25 +64,42 @@ class SessionProfile:
             A profile with every field valid.
         """
         name_key = "username" if "session_name" not in data and "username" in data else "session_name"
+        password = _password_field(data)
         return cls(
             session_name=_required_text(data, name_key, DEFAULT_SESSION_NAME),
             host=_required_text(data, "host", DEFAULT_HOST),
             port=_port_field(data),
-            password=_password_field(data),
+            password=password,
+            save_password=_save_password_field(data, password),
         )
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, str | bool]:
         """Return the profile in the on-disk format, with the port as a string.
 
+        The password is written as an empty string unless save_password is True.
+
         Returns:
-            A dictionary that version 0.9.5 can read.
+            A dictionary that version 0.9.5 can read. The save_password key is
+            ignored by 0.9.5.
         """
         return {
             "session_name": self.session_name,
             "host": self.host,
             "port": str(self.port),
-            "password": self.password,
+            "password": self.password if self.save_password else "",
+            "save_password": self.save_password,
         }
+
+    def with_password(self, password: str) -> "SessionProfile":
+        """Return a copy of this profile with a different in-memory password.
+
+        Args:
+            password: The password to keep for this run.
+
+        Returns:
+            A new profile with the same fields and the given password.
+        """
+        return replace(self, password=password)
 
 
 def parse_port(value: object) -> int:
@@ -286,6 +307,26 @@ def _password_field(data: dict[str, Any]) -> str:
         return value
     log.warning("Settings field password is invalid; using the default.")
     return ""
+
+
+def _save_password_field(data: dict[str, Any], password: str) -> bool:
+    """Return whether the password should be saved, using a default for old files.
+
+    Args:
+        data: The session object being read.
+        password: The password already read from the same object.
+
+    Returns:
+        The stored flag. A missing flag is True only when a password is stored.
+        An invalid flag falls back to the default, False.
+    """
+    if "save_password" not in data:
+        return bool(password)
+    value = data["save_password"]
+    if isinstance(value, bool):
+        return value
+    log.warning("Settings field save_password is invalid; using the default.")
+    return False
 
 
 def _port_field(data: dict[str, Any]) -> int:
