@@ -12,7 +12,7 @@ The app uses only the standard library (Tkinter included); `requirements.txt` is
 
 ```shell
 python app.py                  # run the GUI (needs a display)
-python -m py_compile app.py rcon.py settings.py paths.py command_worker.py    # syntax check
+python -m py_compile app.py theme.py dialogs.py rcon.py settings.py paths.py command_worker.py    # syntax check
 python -m unittest discover -s tests -v    # run the test suite
 python -m unittest tests.test_rcon.RCONClientTests.test_command_returns_response_text    # one test
 ```
@@ -32,7 +32,7 @@ Tests live in `tests/` and use only `unittest`. They need no display or real ser
 
 ## Architecture
 
-Three layers: `rcon.py` holds `RCONClient` (protocol), `settings.py` holds `load_sessions`/`save_sessions` (persistence), and `app.py` holds the Tkinter UI (`GoobyRCON` plus the `SessionPickerDialog` and `OptionsDialog` windows). `command_worker.py` holds `CommandWorker`, which runs one connection's commands. `paths.py` holds file locations. `rcon.py`, `settings.py`, `command_worker.py` and `paths.py` must not import `tkinter` or `app`.
+Three layers: `rcon.py` holds `RCONClient` (protocol), `settings.py` holds `load_sessions`/`save_sessions` (persistence), and the Tkinter UI is split three ways. `app.py` holds `GoobyRCON`, the main window. `dialogs.py` holds `SessionPickerDialog`, `OptionsDialog` and `center_over_parent`. `theme.py` holds the `MC_*` colors, `FONT_*` constants and `make_button`, the shared flat button style (pass only the options that differ). `command_worker.py` holds `CommandWorker`, which runs one connection's commands. `paths.py` holds file locations. `rcon.py`, `settings.py`, `command_worker.py` and `paths.py` must not import `tkinter`, `app`, `theme` or `dialogs`. `dialogs.py` must not import `app`.
 
 ### Threading
 

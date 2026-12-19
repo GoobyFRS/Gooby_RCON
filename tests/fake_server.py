@@ -147,6 +147,7 @@ class FakeRconServer:
             with socket.create_connection((LOOPBACK_HOST, self.port), timeout=self._timeout):
                 pass
         except OSError:
+            # Nothing is left to wake if the connection fails, because the server is already stopped.
             pass
 
     def _serve(self) -> None:
