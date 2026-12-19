@@ -13,6 +13,8 @@ The app uses only the standard library (Tkinter included); `requirements.txt` is
 ```shell
 python app.py                  # run the GUI (needs a display)
 python -m py_compile app.py rcon.py settings.py paths.py    # syntax check
+python -m unittest discover -s tests -v    # run the test suite
+python -m unittest tests.test_rcon.RCONClientTests.test_command_returns_response_text    # one test
 ```
 
 Build the Windows executable. Use this rather than the shorter command in AGENTS.md, which omits the icon. It matches CI, and the `;` separator in `--add-data` is for Windows:
@@ -21,7 +23,7 @@ Build the Windows executable. Use this rather than the shorter command in AGENTS
 python -m PyInstaller --onefile --windowed --name Gooby_RCON --icon assets/icon.ico --add-data "assets/icon.ico;assets" app.py
 ```
 
-There is no test suite or linter config. CI on PRs to `nightly` only checks that the PyInstaller build succeeds (Windows, Python 3.13).
+Tests live in `tests/` and use only `unittest`. They need no display or real server, and never touch a real settings file. CI runs them on PRs to `nightly` and `main` (Ubuntu, Python 3.14). There is no linter config. The build workflow on PRs to `nightly` checks that the PyInstaller build succeeds (Windows, Python 3.13).
 
 ## Branches and releases
 
