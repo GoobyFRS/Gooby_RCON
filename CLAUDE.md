@@ -1,0 +1,58 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+Coding standards live in AGENTS.md:
+
+@AGENTS.md
+
+## Commands
+
+The app uses only the standard library (Tkinter included); `requirements.txt` is just PyInstaller and its dependencies. Windows is the supported platform.
+
+```shell
+python app.py                  # run the GUI (needs a display)
+python -m py_compile app.py    # syntax check
+```
+
+Build the Windows executable. Use this rather than the shorter command in AGENTS.md, which omits the icon. It matches CI, and the `;` separator in `--add-data` is for Windows:
+
+```powershell
+python -m PyInstaller --onefile --windowed --name Gooby_RCON --icon assets/icon.ico --add-data "assets/icon.ico;assets" app.py
+```
+
+There is no test suite or linter config. CI on PRs to `nightly` only checks that the PyInstaller build succeeds (Windows, Python 3.13).
+
+## Branches and releases
+
+- Flow is `feature branch -> nightly -> main`. Feature PRs target `nightly`, never `main`. A weekly workflow opens the `nightly` to `main` promotion PR.
+- Every push to `main` publishes a GitHub release tagged `build-<workflow run number>`. The app has no version constant; do not add one.
+
+## Architecture
+
+Everything is in `app.py`, in three layers: `RCONClient` (protocol), `load_sessions`/`save_sessions` (persistence), and the Tkinter UI (`GoobyRCON` plus the `SessionPickerDialog` and `OptionsDialog` windows).
+
+### Threading
+
+Only the main thread may touch Tkinter. Connecting and each command run in short-lived daemon threads, which put `(msg_type, payload)` tuples on `GoobyRCON._ui_queue`. The main thread drains it every 100 ms and dispatches in `_handle_message`. Types are `connected`, `response`, `error` and `disconnected`; new background work should add a type there. `RCONClient._lock` serializes commands that overlap.
+
+### RCON protocol
+
+Minecraft Java Edition is the primary target, but Source Engine compatibility must be preserved. Things to know before changing `RCONClient`:
+
+- `_recv` has no explicit end-of-response marker: it keeps reading while packets are 4096 bytes or longer, and treats a shorter one as the last.
+- Response IDs are checked only for auth failure (`-1`), not matched to the request, so an unread or late packet shifts every later response.
+- `connect` reads one response to the auth packet. Source servers can send an empty response packet before the auth result, which this does not handle.
+- A socket timeout during a command surfaces as `error`, not `disconnected`, and leaves the socket open.
+
+### Settings and files
+
+- `gooby_rcon_settings.json` and `gooby_rcon.log` are written to `APP_ROOT`: the repo root from source, or the executable's folder when frozen. Bundled assets resolve through `ASSET_DIR` (`sys._MEIPASS` when frozen).
+- The settings file holds passwords in plaintext and is gitignored. Do not read out, modify or commit a developer's copy.
+- Importing `app` has a side effect: it creates the log file.
+- The format is `{"sessions": [...], "active_session": n}`, up to `MAX_SESSIONS` (5). `_normalize_settings` also accepts the older single-profile format and its `username` key, and drops keys missing from `DEFAULT_SETTINGS`, so new profile fields must be added there.
+- Sessions cannot be switched while connected.
+
+## Minecraft context
+
+The current GoobyPack-MC server targets Minecraft 1.21.11 with VanillaTweaks features, Waystones and Balm. Never assume those mods exist on other servers; keep RCON behavior server-agnostic unless a feature explicitly targets a documented version or mod.
