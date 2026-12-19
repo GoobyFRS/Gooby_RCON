@@ -36,7 +36,7 @@ Three layers: `rcon.py` holds `RCONClient` (protocol), `settings.py` holds `load
 
 ### Threading
 
-Only the main thread may touch Tkinter. Connecting and each command run in short-lived daemon threads, which put `UiMessage` objects on `GoobyRCON._ui_queue`. The main thread drains it every 100 ms and dispatches in `_handle_message`. `UiMessage.kind` is `connected`, `response`, `error` or `disconnected`; new background work should add a kind there. Command results set `client`, and `_handle_message` ignores a message whose client is no longer the active one. `RCONClient._lock` serializes commands that overlap.
+Only the main thread may touch Tkinter. Connecting and each command run in short-lived daemon threads, which put `UiMessage` objects on `GoobyRCON._ui_queue`. The main thread drains it every 100 ms and dispatches in `_handle_message`. `UiMessage.kind` is `connected`, `connect_failed`, `response`, `error` or `disconnected`; new background work should add a kind there. Command results set `client`, and `_handle_message` ignores a message whose client is no longer the active one. `RCONClient._lock` serializes commands that overlap.
 
 ### RCON protocol
 
@@ -54,7 +54,7 @@ Minecraft Java Edition is the primary target, but Source Engine compatibility mu
 - The settings file holds passwords in plaintext and is gitignored. Do not read out, modify or commit a developer's copy.
 - Importing `rcon`, `settings` or `paths` creates no files. The log file is created only when `app.main()` calls `setup_logging()`.
 - The format is `{"sessions": [...], "active_session": n}`, up to `MAX_SESSIONS` (5). `normalize_settings` also accepts the older single-profile format and its `username` key, and drops keys missing from `DEFAULT_SETTINGS`, so new profile fields must be added there.
-- Sessions cannot be switched while connected.
+- Sessions cannot be switched while connected or connecting.
 
 ## Minecraft context
 
