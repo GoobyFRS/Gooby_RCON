@@ -7,6 +7,7 @@ import queue
 import sys
 import threading
 import webbrowser
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -20,6 +21,11 @@ from settings import MAX_SESSIONS, load_sessions, normalize_settings, save_sessi
 
 WIKI_LINK = str("https://github.com/GoobyFRS/Gooby_RCON/wiki")
 ISSUES_LINK = str("https://github.com/GoobyFRS/Gooby_RCON/issues")
+
+MAX_HISTORY_ENTRIES = 200
+MAX_CONSOLE_LINES = 5000
+MAX_UI_MESSAGES = 1000
+MAX_MESSAGES_PER_TICK = 100
 
 
 def setup_logging() -> logging.Logger:
@@ -379,8 +385,8 @@ class GoobyRCON(tk.Tk):
         self._rcon: RCONClient | None = None
         self._command_worker: CommandWorker | None = None
         self._state = ConnectionState.DISCONNECTED
-        self._ui_queue: queue.Queue[UiMessage] = queue.Queue()
-        self._history: list[str] = []
+        self._ui_queue: queue.Queue[UiMessage] = queue.Queue(maxsize=MAX_UI_MESSAGES)
+        self._history: deque[str] = deque(maxlen=MAX_HISTORY_ENTRIES)
         self._hist_idx = -1
 
         self._build_menu()
@@ -748,7 +754,11 @@ class GoobyRCON(tk.Tk):
 
     # ── Console Output Rendering
     def _log_to_console(self, text: str, color: str = MC_TEXT):
-        """Thread-safe: always call from UI thread only, or push to queue."""
+        """Append timestamped text to the console. Call from the UI thread only.
+
+        The view follows new output only if it was already at the bottom, so a
+        user reading older lines is not interrupted.
+        """
         timestamp = datetime.now().strftime("[%H:%M:%S] ")
         tag_map = {
             MC_GREEN:  "green",
@@ -760,12 +770,27 @@ class GoobyRCON(tk.Tk):
             MC_TEXT:   "white",
         }
         tag = tag_map.get(color, "white")
+        was_at_bottom = self._console.yview()[1] >= 1.0
 
         self._console.config(state="normal")
         self._console.insert("end", timestamp, "gray")
         self._console.insert("end", text, tag)
+        self._trim_console()
         self._console.config(state="disabled")
-        self._console.see("end")
+        if was_at_bottom:
+            self._console.see("end")
+
+    def _trim_console(self) -> None:
+        """Delete all console lines beyond MAX_CONSOLE_LINES, oldest first.
+
+        The console must be in the normal state. One message can add thousands
+        of lines, so every excess line is removed in a single delete.
+        """
+        line_count = int(self._console.index("end-1c").split(".")[0])
+        excess_lines = line_count - MAX_CONSOLE_LINES
+        if excess_lines <= 0:
+            return
+        self._console.delete("1.0", f"{excess_lines + 1}.0")
 
     def _clear_console(self):
         """Clear the visible console text while preserving the UI state."""
@@ -781,12 +806,13 @@ class GoobyRCON(tk.Tk):
         self.after(self.POLL_INTERVAL_MS, self._schedule_queue_drain)
 
     def _drain_queue(self):
-        """Process queued UI messages from background threads."""
-        try:
-            while True:
-                self._handle_message(self._ui_queue.get_nowait())
-        except queue.Empty:
-            pass
+        """Handle up to MAX_MESSAGES_PER_TICK queued messages, so one tick cannot freeze the window."""
+        for _ in range(MAX_MESSAGES_PER_TICK):
+            try:
+                message = self._ui_queue.get_nowait()
+            except queue.Empty:
+                return
+            self._handle_message(message)
 
     def _handle_message(self, message: UiMessage) -> None:
         """Dispatch background thread updates to the appropriate UI behavior.
