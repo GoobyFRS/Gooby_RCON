@@ -36,7 +36,7 @@ Three layers: `rcon.py` holds `RCONClient` (protocol), `settings.py` holds `load
 
 ### Threading
 
-Only the main thread may touch Tkinter. Connecting and each command run in short-lived daemon threads, which put `(msg_type, payload)` tuples on `GoobyRCON._ui_queue`. The main thread drains it every 100 ms and dispatches in `_handle_message`. Types are `connected`, `response`, `error` and `disconnected`; new background work should add a type there. `RCONClient._lock` serializes commands that overlap.
+Only the main thread may touch Tkinter. Connecting and each command run in short-lived daemon threads, which put `UiMessage` objects on `GoobyRCON._ui_queue`. The main thread drains it every 100 ms and dispatches in `_handle_message`. `UiMessage.kind` is `connected`, `response`, `error` or `disconnected`; new background work should add a kind there. Command results set `client`, and `_handle_message` ignores a message whose client is no longer the active one. `RCONClient._lock` serializes commands that overlap.
 
 ### RCON protocol
 
@@ -45,7 +45,8 @@ Minecraft Java Edition is the primary target, but Source Engine compatibility mu
 - Command replies end with an end marker: after the first packet whose ID matches the command, `command` sends one empty type 0 packet with a new ID, and the reply ends when a packet with that ID arrives. Minecraft answers it with `Unknown request 0`; Source echoes it, sometimes twice. Packets with other IDs, including `-1`, are skipped. Do not send the marker with the command: vanilla Minecraft expects one packet per read.
 - `MAX_PACKET_LENGTH`, `MAX_RESPONSE_BYTES`, `MAX_RESPONSE_PACKETS` and `MAX_COMMAND_BYTES` bound the reads and the command size. A command over `MAX_COMMAND_BYTES` raises `RCONError` before anything is sent.
 - `connect` reads up to `MAX_AUTH_PACKETS` (4) packets after the auth request and skips any whose type is not 2. Source servers send an empty type 0 packet before the auth result, which this handles.
-- A socket timeout during a command surfaces as `error`, not `disconnected`, and leaves the socket open.
+- Any socket failure, including a timeout, during `connect` or `command` closes the client and raises `RCONConnectionError`, so the GUI sees it as disconnected. A timed-out command may still have run on the server, and its message says so. Do not reuse a socket after a failure.
+- `close()` takes no lock and may run on another thread while a command waits. It shuts the socket down before closing it, which wakes the blocked read. Each command and login uses its own local socket reference.
 
 ### Settings and files
 

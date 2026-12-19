@@ -3,6 +3,7 @@
 import select
 import socket
 import struct
+import threading
 import time
 import unittest
 
@@ -31,6 +32,12 @@ UNKNOWN_REQUEST_TEXT = b"Unknown request 0"
 PACKET_PAYLOAD_LIMIT_BYTES = 65_000
 FOUR_KIB = 4096
 OVERSIZED_COMMAND_CHARACTER = "z"
+LOGIN_TIMEOUT_MESSAGE = "Timed out waiting for the server to answer the login."
+COMMAND_TIMEOUT_MESSAGE = "Timed out waiting for the server. The command may still have run."
+CLOSE_TEST_TIMEOUT_SECONDS = 5.0
+CLOSE_MAX_SECONDS = 1.0
+HANDLER_WAIT_SECONDS = 1.0
+PARTIAL_PACKET_BYTES = 6
 
 
 def send_in_chunks(connection: socket.socket, data: bytes) -> None:
@@ -241,8 +248,8 @@ class RCONClientTests(unittest.TestCase):
         self.assertNotIn(PASSWORD, str(raised.exception))
         self.assertNotIn(PASSWORD, "\n".join(logs.output))
 
-    def test_login_timeout_closes_client_and_raises_timeout(self):
-        """A login reply slower than the client timeout closes the client and raises TimeoutError."""
+    def test_login_timeout_closes_client_and_raises_connection_error(self):
+        """A login reply slower than the client timeout closes the client and raises RCONConnectionError."""
 
         def handler(connection: socket.socket) -> None:
             read_packet(connection)
@@ -250,10 +257,11 @@ class RCONClientTests(unittest.TestCase):
 
         with FakeRconServer(handler) as server:
             client = self._make_client(server.port, timeout=SHORT_CLIENT_TIMEOUT_SECONDS)
-            with self.assertLogs("gooby_rcon", level="INFO") as logs, self.assertRaises(TimeoutError) as raised:
+            with self.assertLogs("gooby_rcon", level="INFO") as logs, self.assertRaises(RCONConnectionError) as raised:
                 client.connect()
 
         self.assertFalse(client.connected)
+        self.assertEqual(str(raised.exception), LOGIN_TIMEOUT_MESSAGE)
         self.assertNotIn(PASSWORD, str(raised.exception))
         self.assertNotIn(PASSWORD, "\n".join(logs.output))
 
@@ -508,6 +516,8 @@ class RCONClientTests(unittest.TestCase):
             with self.assertRaises(RCONConnectionError):
                 client.command("list")
 
+        self.assertFalse(client.connected)
+
     def test_oversized_packet_raises_connection_error(self):
         """A packet length above MAX_PACKET_LENGTH raises RCONConnectionError without reading the body."""
 
@@ -521,6 +531,8 @@ class RCONClientTests(unittest.TestCase):
             client.connect()
             with self.assertRaises(RCONConnectionError):
                 client.command("list")
+
+        self.assertFalse(client.connected)
 
     def test_oversized_command_is_rejected_before_sending(self):
         """A command above MAX_COMMAND_BYTES raises RCONError, sends nothing and leaves the client connected."""
@@ -546,6 +558,89 @@ class RCONClientTests(unittest.TestCase):
         self.assertIn(str(RCONClient.MAX_COMMAND_BYTES + 1), str(raised.exception))
         self.assertIn(str(RCONClient.MAX_COMMAND_BYTES), str(raised.exception))
         self.assertNotIn(OVERSIZED_COMMAND_CHARACTER, str(raised.exception))
+
+    def test_command_timeout_raises_connection_error_and_disconnects(self):
+        """A reply slower than the client timeout raises RCONConnectionError and marks the client disconnected."""
+
+        def handler(connection: socket.socket) -> None:
+            accept_login(connection)
+            read_command(connection)
+            time.sleep(SLOW_LOGIN_SECONDS)
+
+        with FakeRconServer(handler) as server:
+            client = self._make_client(server.port, timeout=SHORT_CLIENT_TIMEOUT_SECONDS)
+            client.connect()
+            with self.assertRaises(RCONConnectionError) as raised:
+                client.command("list")
+
+        self.assertFalse(client.connected)
+        self.assertEqual(str(raised.exception), COMMAND_TIMEOUT_MESSAGE)
+
+    def test_server_closing_mid_response_raises_connection_error(self):
+        """A server that closes partway through a reply raises RCONConnectionError and disconnects the client."""
+
+        def handler(connection: socket.socket) -> None:
+            accept_login(connection)
+            command_id, _ = read_command(connection)
+            reply = encode_packet(command_id, PACKET_RESPONSE, RESPONSE_TEXT.encode("utf-8"))
+            connection.sendall(reply[:PARTIAL_PACKET_BYTES])
+
+        with FakeRconServer(handler) as server:
+            client = self._make_client(server.port)
+            client.connect()
+            with self.assertRaises(RCONConnectionError):
+                client.command("list")
+
+        self.assertFalse(client.connected)
+
+    def test_close_from_another_thread_ends_pending_command_quickly(self):
+        """close() from another thread wakes a blocked command well before its 5-second timeout."""
+        command_received = threading.Event()
+        release_handler = threading.Event()
+        command_errors: list[Exception] = []
+
+        def handler(connection: socket.socket) -> None:
+            accept_login(connection)
+            read_command(connection)
+            command_received.set()
+            release_handler.wait(HANDLER_WAIT_SECONDS)
+
+        def run_command(client: RCONClient) -> None:
+            try:
+                client.command("list")
+            except RCONConnectionError as exc:
+                command_errors.append(exc)
+
+        with FakeRconServer(handler) as server:
+            client = self._make_client(server.port, timeout=CLOSE_TEST_TIMEOUT_SECONDS)
+            client.connect()
+            command_thread = threading.Thread(target=run_command, args=(client,))
+            command_thread.start()
+            self.assertTrue(command_received.wait(TEST_TIMEOUT_SECONDS))
+            started = time.monotonic()
+            client.close()
+            command_thread.join(CLOSE_TEST_TIMEOUT_SECONDS)
+            elapsed = time.monotonic() - started
+            release_handler.set()
+
+        self.assertFalse(command_thread.is_alive())
+        self.assertLess(elapsed, CLOSE_MAX_SECONDS)
+        self.assertEqual(len(command_errors), 1)
+        self.assertFalse(client.connected)
+
+    def test_close_twice_is_safe(self):
+        """Calling close() on an already closed client does nothing and raises nothing."""
+
+        def handler(connection: socket.socket) -> None:
+            accept_login(connection)
+
+        with FakeRconServer(handler) as server:
+            client = self._make_client(server.port)
+            client.connect()
+            client.close()
+            client.close()
+
+        self.assertFalse(client.connected)
 
 
 if __name__ == "__main__":
