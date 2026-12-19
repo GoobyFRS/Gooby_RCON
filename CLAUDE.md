@@ -53,7 +53,8 @@ Minecraft Java Edition is the primary target, but Source Engine compatibility mu
 - `gooby_rcon_settings.json` and `gooby_rcon.log` are written to `APP_ROOT`: the repo root from source, or the executable's folder when frozen. Bundled assets resolve through `ASSET_DIR` (`sys._MEIPASS` when frozen).
 - The settings file holds passwords in plaintext and is gitignored. Do not read out, modify or commit a developer's copy.
 - Importing `rcon`, `settings` or `paths` creates no files. The log file is created only when `app.main()` calls `setup_logging()`.
-- The format is `{"sessions": [...], "active_session": n}`, up to `MAX_SESSIONS` (5). `normalize_settings` also accepts the older single-profile format and its `username` key, and drops keys missing from `DEFAULT_SETTINGS`, so new profile fields must be added there.
+- The format is `{"sessions": [...], "active_session": n}`, up to `MAX_SESSIONS` (5). Profiles are `SessionProfile` objects. `SessionProfile.from_dict` falls back to defaults for invalid fields, and still accepts the older single-profile format and its `username` key. `to_dict` writes the port as a string so version 0.9.5 can read the file.
+- A damaged settings file (invalid JSON, invalid UTF-8, or not an object) is renamed to `gooby_rcon_settings.json.corrupt`. Saves write a temporary file and then `os.replace` it in. A failed save raises `SettingsError`, and the GUI shows it without printing "Session saved."
 - Sessions cannot be switched while connected or connecting.
 
 ## Minecraft context

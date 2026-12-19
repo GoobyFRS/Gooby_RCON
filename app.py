@@ -17,7 +17,15 @@ from typing import Callable
 from command_worker import CommandWorker
 from paths import ICON_FILE, LOG_FILE
 from rcon import RCONAuthError, RCONClient, RCONConnectionError, RCONError
-from settings import MAX_SESSIONS, load_sessions, normalize_settings, save_sessions
+from settings import (
+    DEFAULT_SESSION_NAME,
+    MAX_SESSIONS,
+    SessionProfile,
+    SettingsError,
+    load_sessions,
+    parse_port,
+    save_sessions,
+)
 
 WIKI_LINK = str("https://github.com/GoobyFRS/Gooby_RCON/wiki")
 ISSUES_LINK = str("https://github.com/GoobyFRS/Gooby_RCON/issues")
@@ -116,7 +124,7 @@ class SessionPickerDialog(tk.Toplevel):
     def __init__(
         self,
         parent: tk.Misc,
-        sessions: list[dict],
+        sessions: list[SessionProfile],
         active_index: int,
         on_select: Callable[[int], bool],
         on_edit: Callable[[int], None],
@@ -171,7 +179,7 @@ class SessionPickerDialog(tk.Toplevel):
             session = (
                 self._sessions[session_index]
                 if has_session
-                else normalize_settings({}, f"Session {session_index + 1}")
+                else SessionProfile(session_name=f"Session {session_index + 1}")
             )
             row_frame = tk.Frame(self._rows_frame, bg=MC_PANEL)
             row_frame.pack(fill="x", pady=3)
@@ -197,7 +205,7 @@ class SessionPickerDialog(tk.Toplevel):
 
             tk.Button(
                 row_frame,
-                text=session["session_name"] if has_session else "Empty Session",
+                text=session.session_name if has_session else "Empty Session",
                 command=lambda index=session_index: self._select(index),
                 bg=MC_INPUT_BG,
                 fg=MC_TEXT,
@@ -236,13 +244,11 @@ class SessionPickerDialog(tk.Toplevel):
         if self._on_select(session_index):
             self.destroy()
 
-    def update_session(self, session_index: int, settings: dict) -> None:
+    def update_session(self, session_index: int, profile: SessionProfile) -> None:
         """Update a profile row after editing."""
         while len(self._sessions) <= session_index:
-            self._sessions.append(
-                normalize_settings({}, f"Session {len(self._sessions) + 1}")
-            )
-        self._sessions[session_index] = settings
+            self._sessions.append(SessionProfile(session_name=f"Session {len(self._sessions) + 1}"))
+        self._sessions[session_index] = profile
         self._build_rows()
 
     def _center(self, parent: tk.Misc) -> None:
@@ -255,7 +261,12 @@ class SessionPickerDialog(tk.Toplevel):
 
 class OptionsDialog(tk.Toplevel):
     """Modal dialog for configuring a connection profile."""
-    def __init__(self, parent: tk.Misc, settings: dict, on_save):
+    def __init__(
+        self,
+        parent: tk.Misc,
+        profile: SessionProfile,
+        on_save: Callable[[SessionProfile], None],
+    ):
         """Create the settings dialog and build its fields."""
         super().__init__(parent)
         self.title("Options")
@@ -274,6 +285,12 @@ class OptionsDialog(tk.Toplevel):
         ]
 
         pad = {"padx": 12, "pady": 6}
+        initial_values = {
+            "session_name": profile.session_name,
+            "host": profile.host,
+            "port": str(profile.port),
+            "password": profile.password,
+        }
 
         tk.Label(
             self,
@@ -291,7 +308,7 @@ class OptionsDialog(tk.Toplevel):
                 **pad,
             )
 
-            var = tk.StringVar(value=settings.get(key, ""))
+            var = tk.StringVar(value=initial_values[key])
             self._vars[key] = var
 
             show = "*" if secret else ""
@@ -344,19 +361,23 @@ class OptionsDialog(tk.Toplevel):
         self._center(parent)
 
     def _save(self) -> None:
-        """Validate the edited values and persist them via the callback."""
-        data = {key: value.get().strip() for key, value in self._vars.items()}
-        if not data["host"]:
+        """Validate the edited values and pass a new profile to the callback."""
+        host = self._vars["host"].get().strip()
+        if not host:
             messagebox.showerror("Validation", "Host cannot be empty.", parent=self)
             return
         try:
-            port = int(data["port"])
-            if not (1 <= port <= 65535):
-                raise ValueError
+            port = parse_port(self._vars["port"].get())
         except ValueError:
             messagebox.showerror("Validation", "Port must be 1–65535.", parent=self)
             return
-        self._on_save(data)
+        profile = SessionProfile(
+            session_name=self._vars["session_name"].get().strip() or DEFAULT_SESSION_NAME,
+            host=host,
+            port=port,
+            password=self._vars["password"].get(),
+        )
+        self._on_save(profile)
         self.destroy()
 
     def _center(self, parent: tk.Misc) -> None:
@@ -381,7 +402,7 @@ class GoobyRCON(tk.Tk):
         self._protocol_on_delete()
 
         self._sessions, self._active_session_index = load_sessions()
-        self._settings = self._sessions[self._active_session_index]
+        self._settings: SessionProfile = self._sessions[self._active_session_index]
         self._rcon: RCONClient | None = None
         self._command_worker: CommandWorker | None = None
         self._state = ConnectionState.DISCONNECTED
@@ -567,11 +588,29 @@ class GoobyRCON(tk.Tk):
 
         self._active_session_index = session_index
         self._settings = self._sessions[session_index]
-        save_sessions(self._sessions, self._active_session_index)
+        self._save_profiles()
         self._log_to_console(
-            f"Selected session: {self._settings['session_name']}\n",
+            f"Selected session: {self._settings.session_name}\n",
             color=MC_GOLD,
         )
+        return True
+
+    def _save_profiles(self) -> bool:
+        """Save every profile and the active index, showing an error dialog on failure.
+
+        Returns:
+            True if the file was written. False if the save failed; the change
+            is still used for the rest of this run.
+        """
+        try:
+            save_sessions(self._sessions, self._active_session_index)
+        except SettingsError as exc:
+            messagebox.showerror(
+                "Save Failed",
+                f"{exc}\n\nThe change is kept until Gooby_RCON closes.",
+                parent=self,
+            )
+            return False
         return True
 
     def _edit_session(
@@ -581,18 +620,18 @@ class GoobyRCON(tk.Tk):
     ) -> None:
         """Open the editor for one saved or unused session slot."""
         if session_index < len(self._sessions):
-            settings = self._sessions[session_index]
+            profile = self._sessions[session_index]
         else:
-            settings = normalize_settings({}, f"Session {session_index + 1}")
+            profile = SessionProfile(session_name=f"Session {session_index + 1}")
 
-        def on_save(new_settings: dict) -> None:
-            picker.update_session(session_index, new_settings)
-            save_sessions(self._sessions, self._active_session_index)
+        def on_save(new_profile: SessionProfile) -> None:
+            picker.update_session(session_index, new_profile)
             if session_index == self._active_session_index:
-                self._settings = new_settings
-            self._log_to_console("Session saved.\n", color=MC_GOLD)
+                self._settings = new_profile
+            if self._save_profiles():
+                self._log_to_console("Session saved.\n", color=MC_GOLD)
 
-        OptionsDialog(picker, settings, on_save)
+        OptionsDialog(picker, profile, on_save)
     # ── Connection Management
     def _toggle_connection(self):
         """Connect or disconnect based on the current connection state."""
@@ -603,17 +642,12 @@ class GoobyRCON(tk.Tk):
 
     def _connect(self):
         """Attempt to establish an RCON connection using the saved settings."""
-        host = self._settings.get("host", "").strip()
-        port_str = self._settings.get("port", "25575").strip()
-        password = self._settings.get("password", "").strip()
+        host = self._settings.host
+        port = self._settings.port
+        password = self._settings.password
 
         if not host:
             messagebox.showerror("Config Error", "No host configured.\nGo to Options → Options.")
-            return
-        try:
-            port = int(port_str)
-        except ValueError:
-            messagebox.showerror("Config Error", f"Invalid port: {port_str!r}")
             return
 
         self._log_to_console(f"Connecting to {host}:{port}…\n", color=MC_YELLOW)
