@@ -12,7 +12,7 @@ The app uses only the standard library (Tkinter included); `requirements.txt` is
 
 ```shell
 python app.py                  # run the GUI (needs a display)
-python -m py_compile app.py    # syntax check
+python -m py_compile app.py rcon.py settings.py paths.py    # syntax check
 ```
 
 Build the Windows executable. Use this rather than the shorter command in AGENTS.md, which omits the icon. It matches CI, and the `;` separator in `--add-data` is for Windows:
@@ -30,7 +30,7 @@ There is no test suite or linter config. CI on PRs to `nightly` only checks that
 
 ## Architecture
 
-Everything is in `app.py`, in three layers: `RCONClient` (protocol), `load_sessions`/`save_sessions` (persistence), and the Tkinter UI (`GoobyRCON` plus the `SessionPickerDialog` and `OptionsDialog` windows).
+Three layers: `rcon.py` holds `RCONClient` (protocol), `settings.py` holds `load_sessions`/`save_sessions` (persistence), and `app.py` holds the Tkinter UI (`GoobyRCON` plus the `SessionPickerDialog` and `OptionsDialog` windows). `paths.py` holds file locations. `rcon.py`, `settings.py` and `paths.py` must not import `tkinter` or `app`.
 
 ### Threading
 
@@ -49,8 +49,8 @@ Minecraft Java Edition is the primary target, but Source Engine compatibility mu
 
 - `gooby_rcon_settings.json` and `gooby_rcon.log` are written to `APP_ROOT`: the repo root from source, or the executable's folder when frozen. Bundled assets resolve through `ASSET_DIR` (`sys._MEIPASS` when frozen).
 - The settings file holds passwords in plaintext and is gitignored. Do not read out, modify or commit a developer's copy.
-- Importing `app` has a side effect: it creates the log file.
-- The format is `{"sessions": [...], "active_session": n}`, up to `MAX_SESSIONS` (5). `_normalize_settings` also accepts the older single-profile format and its `username` key, and drops keys missing from `DEFAULT_SETTINGS`, so new profile fields must be added there.
+- Importing `rcon`, `settings` or `paths` creates no files. The log file is created only when `app.main()` calls `setup_logging()`.
+- The format is `{"sessions": [...], "active_session": n}`, up to `MAX_SESSIONS` (5). `normalize_settings` also accepts the older single-profile format and its `username` key, and drops keys missing from `DEFAULT_SETTINGS`, so new profile fields must be added there.
 - Sessions cannot be switched while connected.
 
 ## Minecraft context
