@@ -62,6 +62,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: build-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
           name: Gooby RCON build ${{ github.run_number }}
           files: dist/Gooby_RCON.exe
           fail_on_unmatched_files: true
