@@ -7,6 +7,7 @@ import queue
 import sys
 import threading
 import webbrowser
+from dataclasses import dataclass
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from typing import Callable
@@ -50,6 +51,21 @@ MC_INPUT_BG  = "#111111"       # command input bg
 FONT_CONSOLE = ("Courier New", 10)
 FONT_UI      = ("Segoe UI", 10) if sys.platform == "win32" else ("DejaVu Sans", 10)
 FONT_BOLD    = ("Segoe UI", 10, "bold") if sys.platform == "win32" else ("DejaVu Sans", 10, "bold")
+
+
+@dataclass(frozen=True)
+class UiMessage:
+    """A message from a background thread to the Tkinter main thread.
+
+    Attributes:
+        kind: One of connected, response, error or disconnected.
+        payload: The new client for connected, otherwise display text.
+        client: The client that produced a command result. None for connect
+            results and for errors raised before any client exists.
+    """
+    kind: str
+    payload: object
+    client: RCONClient | None = None
 
 
 class SessionPickerDialog(tk.Toplevel):
@@ -326,7 +342,7 @@ class GoobyRCON(tk.Tk):
         self._settings = self._sessions[self._active_session_index]
         self._rcon: RCONClient | None = None
         self._connected = False
-        self._ui_queue: queue.Queue[tuple[str, object]] = queue.Queue()
+        self._ui_queue: queue.Queue[UiMessage] = queue.Queue()
         self._history: list[str] = []
         self._hist_idx = -1
 
@@ -564,12 +580,12 @@ class GoobyRCON(tk.Tk):
             try:
                 client = RCONClient(host, port, password)
                 client.connect()
-                self._ui_queue.put(("connected", client))
+                self._ui_queue.put(UiMessage("connected", client))
             except (RCONAuthError, RCONConnectionError, RCONError) as exc:
-                self._ui_queue.put(("error", str(exc)))
+                self._ui_queue.put(UiMessage("error", str(exc)))
             except Exception as exc:
                 log.exception("Unexpected error during connect")
-                self._ui_queue.put(("error", f"Unexpected error: {exc}"))
+                self._ui_queue.put(UiMessage("error", f"Unexpected error: {exc}"))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -632,19 +648,19 @@ class GoobyRCON(tk.Tk):
 
         client = self._rcon
         if client is None:
-            self._ui_queue.put(("error", "Not connected."))
+            self._ui_queue.put(UiMessage("error", "Not connected."))
             return "break"
 
         def _worker(command: str, active_client: RCONClient) -> None:
             try:
                 response = active_client.command(command)
-                self._ui_queue.put(("response", response or "(no response)"))
+                self._ui_queue.put(UiMessage("response", response or "(no response)", active_client))
             except RCONConnectionError as exc:
                 log.error(f"Connection lost while sending command: {exc}")
-                self._ui_queue.put(("disconnected", str(exc)))
+                self._ui_queue.put(UiMessage("disconnected", str(exc), active_client))
             except Exception as exc:
                 log.exception("Error sending command")
-                self._ui_queue.put(("error", str(exc)))
+                self._ui_queue.put(UiMessage("error", str(exc), active_client))
 
         threading.Thread(target=_worker, args=(cmd, client), daemon=True).start()
         return "break"
@@ -713,22 +729,32 @@ class GoobyRCON(tk.Tk):
         """Process queued UI messages from background threads."""
         try:
             while True:
-                msg_type, payload = self._ui_queue.get_nowait()
-                self._handle_message(msg_type, payload)
+                self._handle_message(self._ui_queue.get_nowait())
         except queue.Empty:
             pass
 
-    def _handle_message(self, msg_type: str, payload):
-        """Dispatch background thread updates to the appropriate UI behavior."""
-        if msg_type == "connected":
-            self._on_connected(payload)
+    def _handle_message(self, message: UiMessage) -> None:
+        """Dispatch background thread updates to the appropriate UI behavior.
 
-        elif msg_type == "response":
-            self._log_to_console(payload + "\n", color=MC_TEXT)
+        Messages from a command's client are ignored once that client is no
+        longer the active one, so a late result cannot change a newer connection.
 
-        elif msg_type == "error":
-            self._log_to_console(f"ERROR: {payload}\n", color=MC_RED)
-            log.error(f"UI error message: {payload}")
+        Args:
+            message: The message taken from the UI queue.
+        """
+        if message.client is not None and message.client is not self._rcon:
+            log.debug(f"Ignored {message.kind} message from an inactive connection")
+            return
+
+        if message.kind == "connected":
+            self._on_connected(message.payload)
+
+        elif message.kind == "response":
+            self._log_to_console(message.payload + "\n", color=MC_TEXT)
+
+        elif message.kind == "error":
+            self._log_to_console(f"ERROR: {message.payload}\n", color=MC_RED)
+            log.error(f"UI error message: {message.payload}")
             # reset connection state on errors that imply disconnection
             if self._rcon and not self._rcon.connected:
                 self._disconnect()
@@ -738,9 +764,9 @@ class GoobyRCON(tk.Tk):
                 if self._connected:
                     self._cmd_entry.config(state="normal")
 
-        elif msg_type == "disconnected":
-            self._log_to_console(f"Lost connection: {payload}\n", color=MC_RED)
-            log.warning(f"Disconnected: {payload}")
+        elif message.kind == "disconnected":
+            self._log_to_console(f"Lost connection: {message.payload}\n", color=MC_RED)
+            log.warning(f"Disconnected: {message.payload}")
             self._disconnect()
 
     # ── Cleanup and Exit Handling

@@ -4,8 +4,13 @@ import logging
 import socket
 import struct
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 
 log = logging.getLogger("gooby_rcon")
+
+LOGIN_TIMEOUT_MESSAGE = "Timed out waiting for the server to answer the login."
+COMMAND_TIMEOUT_MESSAGE = "Timed out waiting for the server. The command may still have run."
 
 # RCON Protocol
 class RCONError(Exception):
@@ -25,13 +30,18 @@ class RCONClient:
     PACKET_RESPONSE = 0
     AUTH_FAIL_ID = -1
     MAX_AUTH_PACKETS = 4
+    MIN_PACKET_LENGTH = 10
+    MAX_PACKET_LENGTH = 65_536
+    MAX_RESPONSE_BYTES = 1_048_576
+    MAX_RESPONSE_PACKETS = 1024
+    MAX_COMMAND_BYTES = 1446
 
     def __init__(self, host: str, port: int, password: str, timeout: float = 10.0):
         self.host = host
         self.port = port
         self.password = password
         self.timeout = timeout
-        self._sock = None
+        self._sock: socket.socket | None = None
         self._lock = threading.Lock()
         self._req_id = 1
         self._recv_buffer = bytearray()
@@ -39,36 +49,31 @@ class RCONClient:
     def connect(self) -> None:
         """Open the socket and authenticate with the server.
 
+        The client is closed again if the login fails for any reason.
+
         Raises:
-            RCONConnectionError: If the socket cannot be opened or the login reply is unexpected.
+            RCONConnectionError: If the socket cannot be opened, the login times
+                out or fails at the network level, or the login reply is unexpected.
             RCONAuthError: If the server rejects the password.
-            TimeoutError: If the server does not answer the login within the timeout.
         """
         log.info(f"Connecting to {self.host}:{self.port}")
-        try:
-            self._sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
-            self._sock.settimeout(self.timeout)
-        except OSError as exc:
-            log.error(f"Connection failed: {exc}")
-            raise RCONConnectionError(f"Cannot connect to {self.host}:{self.port} — {exc}") from exc
-
-        try:
-            self._authenticate()
-        except BaseException:
-            self.close()
-            raise
+        self._recv_buffer.clear()
+        sock = self._open_socket()
+        self._sock = sock
+        with self._network_guard(sock, LOGIN_TIMEOUT_MESSAGE):
+            self._authenticate(sock)
         log.info("RCON authenticated successfully.")
 
     def close(self) -> None:
-        """Close the active socket if it exists."""
-        if self._sock:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-            finally:
-                self._sock = None
-        self._recv_buffer.clear()
+        """Shut down and close the active socket. Safe to call more than once.
+
+        Takes no lock, so it can run on another thread while a command waits
+        for a reply. Shutting down first wakes that thread's blocked read.
+        """
+        sock = self._sock
+        self._sock = None
+        if sock is not None:
+            _shutdown_and_close(sock)
         log.info("RCON connection closed.")
 
     @property
@@ -77,25 +82,90 @@ class RCONClient:
         return self._sock is not None
 
     def command(self, cmd: str) -> str:
-        """Send a command and return the server response string."""
-        if not self.connected:
-            raise RCONConnectionError("Not connected.")
-        with self._lock:
-            self._send_packet(self.PACKET_COMMAND, cmd)
-            _, _, payload = self._recv()
-            return payload
+        """Send a command and return the server response string.
 
-    def _authenticate(self) -> None:
+        Raises:
+            RCONError: If the command is longer than MAX_COMMAND_BYTES. Nothing is
+                sent and the client stays connected.
+            RCONConnectionError: If the connection fails or times out. The client
+                is closed first.
+        """
+        command_size = len(cmd.encode("utf-8"))
+        if command_size > self.MAX_COMMAND_BYTES:
+            raise RCONError(f"Command is {command_size} bytes; the limit is {self.MAX_COMMAND_BYTES}.")
+        sock = self._sock
+        if sock is None:
+            raise RCONConnectionError("Not connected.")
+        with self._lock, self._network_guard(sock, COMMAND_TIMEOUT_MESSAGE):
+            request_id = self._send_packet(sock, self.PACKET_COMMAND, cmd)
+            return self._read_response(sock, request_id)
+
+    def _open_socket(self) -> socket.socket:
+        """Open a TCP connection to the server using the client timeout.
+
+        Returns:
+            The connected socket.
+
+        Raises:
+            RCONConnectionError: If the connection cannot be made.
+        """
+        try:
+            sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        except OSError as exc:
+            log.error(f"Connection failed: {exc}")
+            raise RCONConnectionError(f"Cannot connect to {self.host}:{self.port} — {exc}") from exc
+        sock.settimeout(self.timeout)
+        return sock
+
+    @contextmanager
+    def _network_guard(self, sock: socket.socket, timeout_message: str) -> Iterator[None]:
+        """Turn network failures in the block into RCONConnectionError and close the client.
+
+        Args:
+            sock: The socket the block uses. The client is closed only while it
+                is still the active socket, so a stale operation cannot close a
+                newer connection.
+            timeout_message: Message used when the block times out.
+
+        Raises:
+            RCONConnectionError: For a timeout or any other OSError in the block.
+            BaseException: Any other error is re-raised unchanged after the client is closed.
+        """
+        try:
+            yield
+        except TimeoutError as exc:
+            self._drop_socket(sock)
+            raise RCONConnectionError(timeout_message) from exc
+        except OSError as exc:
+            self._drop_socket(sock)
+            raise RCONConnectionError(f"Connection to {self.host}:{self.port} failed: {exc}") from exc
+        except BaseException:
+            self._drop_socket(sock)
+            raise
+
+    def _drop_socket(self, sock: socket.socket) -> None:
+        """Close the client if sock is still its active socket.
+
+        Args:
+            sock: The socket that failed.
+        """
+        if self._sock is sock:
+            self.close()
+
+    def _authenticate(self, sock: socket.socket) -> None:
         """Send the password and read replies until the login result arrives.
+
+        Args:
+            sock: The socket for this login.
 
         Raises:
             RCONAuthError: If the server replies to the login with the failure ID.
             RCONConnectionError: If the login reply has an unexpected ID, or no
                 login reply arrives within MAX_AUTH_PACKETS packets.
         """
-        request_id = self._send_packet(self.PACKET_AUTH, self.password)
+        request_id = self._send_packet(sock, self.PACKET_AUTH, self.password)
         for _ in range(self.MAX_AUTH_PACKETS):
-            resp_id, resp_type, _ = self._recv()
+            resp_id, resp_type, _ = self._read_packet(sock)
             if resp_type != self.PACKET_AUTH_RESP:
                 continue
             if resp_id == self.AUTH_FAIL_ID:
@@ -113,10 +183,11 @@ class RCONClient:
         self._req_id = (self._req_id % 0x7FFFFFFF) + 1
         return self._req_id
 
-    def _send_packet(self, pkt_type: int, payload: str) -> int:
+    def _send_packet(self, sock: socket.socket, pkt_type: int, payload: str) -> int:
         """Encode and send one packet without reading any reply.
 
         Args:
+            sock: The socket to write to.
             pkt_type: RCON packet type, such as PACKET_AUTH or PACKET_COMMAND.
             payload: Text body of the packet.
 
@@ -126,38 +197,79 @@ class RCONClient:
         req_id = self._next_id()
         encoded = payload.encode("utf-8")
         data = struct.pack("<ii", req_id, pkt_type) + encoded + b"\x00\x00"
-        self._sock.sendall(struct.pack("<i", len(data)) + data)
+        sock.sendall(struct.pack("<i", len(data)) + data)
         return req_id
 
-    def _recv(self):
-        """Read one Source RCON packet or a fragmented multi-packet response."""
-        packets: list[tuple[int, int, str]] = []
+    def _read_response(self, sock: socket.socket, request_id: int) -> str:
+        """Read the packets of one command reply, up to the end marker.
 
-        while True:
-            raw_len = self._recv_exact(4)
-            length = struct.unpack("<i", raw_len)[0]
-            if length < 10:
-                raise RCONConnectionError(f"Invalid RCON packet length: {length}")
+        Packets with an unrelated ID are ignored. After the first packet with
+        the request ID, one empty type 0 end marker is sent. The reply ends when
+        a packet with the marker's ID arrives; its contents are discarded.
 
-            body = self._recv_exact(length)
-            resp_id, resp_type = struct.unpack("<ii", body[:8])
-            payload = body[8:-2].decode("utf-8", errors="replace")
-            packets.append((resp_id, resp_type, payload))
+        Args:
+            sock: The socket for this command.
+            request_id: ID of the command packet that was sent.
 
-            if length < 4096:
-                break
+        Returns:
+            The reply text, decoded once from the joined payload bytes.
 
-        if len(packets) == 1:
-            return packets[0]
+        Raises:
+            RCONConnectionError: If a limit is exceeded or no end marker arrives
+                within MAX_RESPONSE_PACKETS packets.
+        """
+        marker_id: int | None = None
+        chunks: list[bytes] = []
+        total_bytes = 0
+        for _ in range(self.MAX_RESPONSE_PACKETS):
+            resp_id, _, payload = self._read_packet(sock)
+            if marker_id is not None and resp_id == marker_id:
+                return b"".join(chunks).decode("utf-8", errors="replace")
+            if resp_id != request_id:
+                continue
+            if marker_id is None:
+                marker_id = self._send_packet(sock, self.PACKET_RESPONSE, "")
+            total_bytes += len(payload)
+            if total_bytes > self.MAX_RESPONSE_BYTES:
+                raise RCONConnectionError(f"Server reply exceeds {self.MAX_RESPONSE_BYTES} bytes.")
+            chunks.append(payload)
+        raise RCONConnectionError(f"No end marker within {self.MAX_RESPONSE_PACKETS} reply packets.")
 
-        resp_id, resp_type, _ = packets[0]
-        combined_payload = "".join(packet_payload for _, _, packet_payload in packets)
-        return resp_id, resp_type, combined_payload
+    def _read_packet(self, sock: socket.socket) -> tuple[int, int, bytes]:
+        """Read one RCON packet and return its ID, type and raw payload bytes.
 
-    def _recv_exact(self, byte_count: int) -> bytes:
-        """Read exactly the requested number of bytes, preserving buffered data."""
+        Args:
+            sock: The socket to read from.
+
+        Returns:
+            A tuple of (response_id, packet_type, payload_bytes).
+
+        Raises:
+            RCONConnectionError: If the packet length is outside the allowed range.
+        """
+        length = struct.unpack("<i", self._recv_exact(sock, 4))[0]
+        if not self.MIN_PACKET_LENGTH <= length <= self.MAX_PACKET_LENGTH:
+            raise RCONConnectionError(f"Invalid RCON packet length: {length}")
+
+        body = self._recv_exact(sock, length)
+        resp_id, resp_type = struct.unpack("<ii", body[:8])
+        return resp_id, resp_type, body[8:-2]
+
+    def _recv_exact(self, sock: socket.socket, byte_count: int) -> bytes:
+        """Read exactly the requested number of bytes, preserving buffered data.
+
+        Args:
+            sock: The socket to read from.
+            byte_count: Number of bytes to return.
+
+        Returns:
+            The requested bytes.
+
+        Raises:
+            RCONConnectionError: If the server closes the connection first.
+        """
         while len(self._recv_buffer) < byte_count:
-            chunk = self._sock.recv(byte_count - len(self._recv_buffer))
+            chunk = sock.recv(byte_count - len(self._recv_buffer))
             if not chunk:
                 raise RCONConnectionError("Connection closed by server.")
             self._recv_buffer.extend(chunk)
@@ -165,3 +277,15 @@ class RCONClient:
         data = bytes(self._recv_buffer[:byte_count])
         del self._recv_buffer[:byte_count]
         return data
+
+
+def _shutdown_and_close(sock: socket.socket) -> None:
+    """Shut down both directions of a socket, then close it, ignoring OS errors.
+
+    Args:
+        sock: The socket to shut down and close.
+    """
+    with suppress(OSError):
+        sock.shutdown(socket.SHUT_RDWR)
+    with suppress(OSError):
+        sock.close()
