@@ -9,7 +9,8 @@ Download the latest build from [Releases](https://github.com/GoobyFRS/Gooby_RCON
 
 ## Project Setup
 
-Gooby_RCON currently provides a Windows Tkinter GUI.
+Gooby_RCON currently provides a Windows Tkinter GUI. Python 3.14 is the
+development version; CI tests and the Windows build use it too.
 
 ```powershell
 python -m venv venv

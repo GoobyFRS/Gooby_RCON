@@ -23,7 +23,7 @@ Build the Windows executable. Use this rather than the shorter command in AGENTS
 python -m PyInstaller --onefile --windowed --name Gooby_RCON --icon assets/icon.ico --add-data "assets/icon.ico;assets" app.py
 ```
 
-Tests live in `tests/` and use only `unittest`. They need no display or real server, and never touch a real settings file. CI runs them on PRs to `nightly` and `main` (Ubuntu, Python 3.14). There is no linter config. The build workflow on PRs to `nightly` checks that the PyInstaller build succeeds (Windows, Python 3.13).
+Tests live in `tests/` and use only `unittest`. They need no display or real server, and never touch a real settings file. CI runs them on PRs to `nightly` and `main` (Ubuntu, Python 3.14). There is no linter config. The build workflow on PRs to `nightly` checks that the PyInstaller build succeeds (Windows, Python 3.14).
 
 ## Branches and releases
 
