@@ -13,6 +13,7 @@ from enum import Enum
 from logging.handlers import RotatingFileHandler
 from typing import Callable
 
+from command_worker import CommandWorker
 from paths import ICON_FILE, LOG_FILE
 from rcon import RCONAuthError, RCONClient, RCONConnectionError, RCONError
 from settings import MAX_SESSIONS, load_sessions, normalize_settings, save_sessions
@@ -376,6 +377,7 @@ class GoobyRCON(tk.Tk):
         self._sessions, self._active_session_index = load_sessions()
         self._settings = self._sessions[self._active_session_index]
         self._rcon: RCONClient | None = None
+        self._command_worker: CommandWorker | None = None
         self._state = ConnectionState.DISCONNECTED
         self._ui_queue: queue.Queue[UiMessage] = queue.Queue()
         self._history: list[str] = []
@@ -625,7 +627,10 @@ class GoobyRCON(tk.Tk):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _disconnect(self):
-        """Close the active RCON session and reset the UI status."""
+        """Stop the command worker, close the active RCON session and reset the UI status."""
+        if self._command_worker is not None:
+            self._command_worker.stop()
+            self._command_worker = None
         if self._rcon:
             try:
                 self._rcon.close()
@@ -642,12 +647,28 @@ class GoobyRCON(tk.Tk):
             client: The authenticated client. Its host and port are shown.
         """
         self._rcon = client
+        self._start_command_worker(client)
         self._set_state(ConnectionState.CONNECTED)
         self._host_label.config(text=f"{client.host}:{client.port}")
         self._log_to_console(
             f"Connected to {client.host}:{client.port}\n", color=MC_GREEN
         )
         self._cmd_entry.focus_set()
+
+    def _start_command_worker(self, client: RCONClient) -> None:
+        """Start the command worker for one connection.
+
+        Each result is tagged with the client it came from, so a result from an
+        earlier connection is ignored once that connection is no longer active.
+
+        Args:
+            client: The connected client the worker runs commands on.
+        """
+        def on_result(kind: str, payload: str) -> None:
+            self._ui_queue.put(UiMessage(kind, payload, client))
+
+        self._command_worker = CommandWorker(client, on_result)
+        self._command_worker.start()
 
     def _set_state(self, state: ConnectionState) -> None:
         """Set the connection state and refresh every control that shows it.
@@ -676,37 +697,27 @@ class GoobyRCON(tk.Tk):
 
     # ── User Command Sending
     def _on_send(self, event=None):
-        """Send the current command to the active server and log the result."""
-        if self._state is not ConnectionState.CONNECTED:
+        """Submit the current command to the command worker and echo it once accepted.
+
+        The entry keeps its text if the worker refuses the command.
+        """
+        if self._state is not ConnectionState.CONNECTED or self._command_worker is None:
             return "break"
         cmd = self._cmd_var.get().strip()
         if not cmd:
             return "break"
+        if not self._command_worker.submit(cmd):
+            self._log_to_console(
+                "Too many pending commands. Wait for the server to respond.\n",
+                color=MC_YELLOW,
+            )
+            return "break"
 
         self._log_to_console(f"> {cmd}\n", color=MC_AQUA)
-
         if not self._history or self._history[-1] != cmd:
             self._history.append(cmd)
         self._hist_idx = -1
         self._cmd_var.set("")
-
-        client = self._rcon
-        if client is None:
-            self._ui_queue.put(UiMessage("error", "Not connected."))
-            return "break"
-
-        def _worker(command: str, active_client: RCONClient) -> None:
-            try:
-                response = active_client.command(command)
-                self._ui_queue.put(UiMessage("response", response or "(no response)", active_client))
-            except RCONConnectionError as exc:
-                log.error(f"Connection lost while sending command: {exc}")
-                self._ui_queue.put(UiMessage("disconnected", str(exc), active_client))
-            except Exception as exc:
-                log.exception("Error sending command")
-                self._ui_queue.put(UiMessage("error", str(exc), active_client))
-
-        threading.Thread(target=_worker, args=(cmd, client), daemon=True).start()
         return "break"
 
     # ── Command History
