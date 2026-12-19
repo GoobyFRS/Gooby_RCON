@@ -18,6 +18,12 @@ AUTH_FAIL_ID = -1
 RESPONSE_TEXT = "There are 2 of a max of 20 players online."
 CHUNK_SIZE = 3
 CHUNK_PAUSE_SECONDS = 0.01
+UNRELATED_ID = 999
+EMPTY_AUTH_PACKET_COUNT = 4
+SHORT_CLIENT_TIMEOUT_SECONDS = 0.2
+SLOW_LOGIN_SECONDS = 0.5
+FIRST_RESPONSE_TEXT = "first reply"
+SECOND_RESPONSE_TEXT = "second reply"
 
 
 def send_in_chunks(connection: socket.socket, data: bytes) -> None:
@@ -36,16 +42,17 @@ def send_in_chunks(connection: socket.socket, data: bytes) -> None:
 class RCONClientTests(unittest.TestCase):
     """Protocol behavior of RCONClient that works today."""
 
-    def _make_client(self, port: int) -> RCONClient:
+    def _make_client(self, port: int, timeout: float = TEST_TIMEOUT_SECONDS) -> RCONClient:
         """Create a client for the fake server and close it after the test.
 
         Args:
             port: Port of the running FakeRconServer.
+            timeout: Socket timeout for the client, in seconds.
 
         Returns:
             An unconnected RCONClient.
         """
-        client = RCONClient(SERVER_HOST, port, PASSWORD, timeout=TEST_TIMEOUT_SECONDS)
+        client = RCONClient(SERVER_HOST, port, PASSWORD, timeout=timeout)
         self.addCleanup(client.close)
         return client
 
@@ -74,10 +81,103 @@ class RCONClientTests(unittest.TestCase):
 
         with FakeRconServer(handler) as server:
             client = self._make_client(server.port)
-            with self.assertLogs("gooby_rcon", level="ERROR"), self.assertRaises(RCONAuthError):
+            with self.assertLogs("gooby_rcon", level="INFO") as logs, self.assertRaises(RCONAuthError) as raised:
                 client.connect()
 
         self.assertFalse(client.connected)
+        self.assertNotIn(PASSWORD, str(raised.exception))
+        self.assertNotIn(PASSWORD, "\n".join(logs.output))
+
+    def test_empty_response_before_auth_failure_raises_auth_error(self):
+        """An empty type 0 packet before a type 2 failure is skipped, then RCONAuthError is raised."""
+
+        def handler(connection: socket.socket) -> None:
+            request_id, _, _ = read_packet(connection)
+            connection.sendall(encode_packet(request_id, PACKET_RESPONSE, b""))
+            connection.sendall(encode_packet(AUTH_FAIL_ID, PACKET_AUTH_RESPONSE, b""))
+
+        with FakeRconServer(handler) as server:
+            client = self._make_client(server.port)
+            with self.assertLogs("gooby_rcon", level="INFO") as logs, self.assertRaises(RCONAuthError) as raised:
+                client.connect()
+
+        self.assertFalse(client.connected)
+        self.assertNotIn(PASSWORD, str(raised.exception))
+        self.assertNotIn(PASSWORD, "\n".join(logs.output))
+
+    def test_login_reply_with_unrelated_id_raises_connection_error(self):
+        """A type 2 login reply whose ID matches neither the request nor -1 raises RCONConnectionError."""
+
+        def handler(connection: socket.socket) -> None:
+            read_packet(connection)
+            connection.sendall(encode_packet(UNRELATED_ID, PACKET_AUTH_RESPONSE, b""))
+
+        with FakeRconServer(handler) as server:
+            client = self._make_client(server.port)
+            with self.assertLogs("gooby_rcon", level="INFO") as logs, self.assertRaises(RCONConnectionError) as raised:
+                client.connect()
+
+        self.assertFalse(client.connected)
+        self.assertNotIn(PASSWORD, str(raised.exception))
+        self.assertNotIn(PASSWORD, "\n".join(logs.output))
+
+    def test_only_empty_responses_raise_connection_error(self):
+        """Empty type 0 packets alone never complete login and raise RCONConnectionError."""
+
+        def handler(connection: socket.socket) -> None:
+            request_id, _, _ = read_packet(connection)
+            for _ in range(EMPTY_AUTH_PACKET_COUNT):
+                connection.sendall(encode_packet(request_id, PACKET_RESPONSE, b""))
+
+        with FakeRconServer(handler) as server:
+            client = self._make_client(server.port)
+            with self.assertLogs("gooby_rcon", level="INFO") as logs, self.assertRaises(RCONConnectionError) as raised:
+                client.connect()
+
+        self.assertFalse(client.connected)
+        self.assertNotIn(PASSWORD, str(raised.exception))
+        self.assertNotIn(PASSWORD, "\n".join(logs.output))
+
+    def test_login_timeout_closes_client_and_raises_timeout(self):
+        """A login reply slower than the client timeout closes the client and raises TimeoutError."""
+
+        def handler(connection: socket.socket) -> None:
+            read_packet(connection)
+            time.sleep(SLOW_LOGIN_SECONDS)
+
+        with FakeRconServer(handler) as server:
+            client = self._make_client(server.port, timeout=SHORT_CLIENT_TIMEOUT_SECONDS)
+            with self.assertLogs("gooby_rcon", level="INFO") as logs, self.assertRaises(TimeoutError) as raised:
+                client.connect()
+
+        self.assertFalse(client.connected)
+        self.assertNotIn(PASSWORD, str(raised.exception))
+        self.assertNotIn(PASSWORD, "\n".join(logs.output))
+
+    def test_empty_response_before_login_result_keeps_replies_in_step(self):
+        """Login sent with an empty type 0 packet first still gives each command its own reply."""
+
+        def handler(connection: socket.socket) -> None:
+            request_id, _, _ = read_packet(connection)
+            login_replies = (
+                encode_packet(request_id, PACKET_RESPONSE, b"")
+                + encode_packet(request_id, PACKET_AUTH_RESPONSE, b"")
+            )
+            connection.sendall(login_replies)
+            first_id, _, _ = read_packet(connection)
+            connection.sendall(encode_packet(first_id, PACKET_RESPONSE, FIRST_RESPONSE_TEXT.encode("utf-8")))
+            second_id, _, _ = read_packet(connection)
+            connection.sendall(encode_packet(second_id, PACKET_RESPONSE, SECOND_RESPONSE_TEXT.encode("utf-8")))
+
+        with FakeRconServer(handler) as server:
+            client = self._make_client(server.port)
+            client.connect()
+            first_response = client.command("first")
+            second_response = client.command("second")
+
+        self.assertTrue(client.connected)
+        self.assertEqual(first_response, FIRST_RESPONSE_TEXT)
+        self.assertEqual(second_response, SECOND_RESPONSE_TEXT)
 
     def test_command_returns_response_text(self):
         """A command sends a type 2 packet and returns the type 0 reply payload."""
