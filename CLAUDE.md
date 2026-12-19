@@ -8,11 +8,12 @@ Coding standards live in AGENTS.md:
 
 ## Commands
 
-The app uses only the standard library (Tkinter included); `requirements.txt` is just PyInstaller and its dependencies. Windows is the supported platform.
+The app uses only the standard library (Tkinter included); `requirements.txt` is just PyInstaller and its dependencies. Windows is the supported GUI platform; `cli.py` targets headless Linux.
 
 ```shell
 python app.py                  # run the GUI (needs a display)
-python -m py_compile app.py theme.py dialogs.py rcon.py settings.py paths.py command_worker.py    # syntax check
+python cli.py --host <host>    # run the terminal client (no display needed)
+python -m py_compile app.py theme.py dialogs.py rcon.py settings.py paths.py command_worker.py cli.py    # syntax check
 python -m unittest discover -s tests -v    # run the test suite
 python -m unittest tests.test_rcon.RCONClientTests.test_command_returns_response_text    # one test
 ```
@@ -32,7 +33,7 @@ Tests live in `tests/` and use only `unittest`. They need no display or real ser
 
 ## Architecture
 
-Three layers: `rcon.py` holds `RCONClient` (protocol), `settings.py` holds `load_sessions`/`save_sessions` (persistence), and the Tkinter UI is split three ways. `app.py` holds `GoobyRCON`, the main window. `dialogs.py` holds `SessionPickerDialog`, `OptionsDialog` and `center_over_parent`. `theme.py` holds the `MC_*` colors, `FONT_*` constants and `make_button`, the shared flat button style (pass only the options that differ). `command_worker.py` holds `CommandWorker`, which runs one connection's commands. `paths.py` holds file locations. `rcon.py`, `settings.py`, `command_worker.py` and `paths.py` must not import `tkinter`, `app`, `theme` or `dialogs`. `dialogs.py` must not import `app`.
+Three layers: `rcon.py` holds `RCONClient` (protocol), `settings.py` holds `load_sessions`/`save_sessions` (persistence), and the Tkinter UI is split three ways. `app.py` holds `GoobyRCON`, the main window. `dialogs.py` holds `SessionPickerDialog`, `OptionsDialog` and `center_over_parent`. `theme.py` holds the `MC_*` colors, `FONT_*` constants and `make_button`, the shared flat button style (pass only the options that differ). `command_worker.py` holds `CommandWorker`, which runs one connection's commands. `paths.py` holds file locations. `cli.py` is the headless entry point. It uses `RCONClient` and `parse_port` directly, with no `CommandWorker` and no saved sessions. `rcon.py`, `settings.py`, `command_worker.py`, `paths.py` and `cli.py` must not import `tkinter`, `app`, `theme` or `dialogs`. `dialogs.py` must not import `app`.
 
 ### Threading
 
@@ -58,6 +59,16 @@ Minecraft Java Edition is the primary target, but Source Engine compatibility mu
 - `_connect` asks for the password on the UI thread when none is in memory. The entered password stays in memory for that profile until the app closes. On `auth_failed` it is cleared, so the next attempt asks again. Other failures keep it. With saving on, a prompted password is written after a successful login, and is also cleared on `auth_failed`. Passwords never go to logs, console output or error text.
 - A damaged settings file (invalid JSON, invalid UTF-8, or not an object) is renamed to `gooby_rcon_settings.json.corrupt`. Saves write a temporary file and then `os.replace` it in. A failed save raises `SettingsError`, and the GUI shows it without printing "Session saved."
 - Sessions cannot be switched while connected or connecting.
+
+### Headless CLI
+
+- `cli.py` writes replies to stdout. Status lines and errors go to stderr.
+- Exit codes are the `EXIT_*` constants in `cli.py`. README documents them too, so keep both in step.
+- The password comes only from `GOOBY_RCON_PASSWORD` or `getpass`. Never add a password option.
+- A `GetPassWarning` is treated as an error, so piped commands are never read as the password.
+- `cli.py` attaches a `NullHandler` to the `gooby_rcon` logger and writes no log file.
+- Control characters are removed from server text before it is printed.
+- Input lines are sent as typed. The CLI has no local commands, so `exit` and `quit` go to the server.
 
 ## Minecraft context
 
