@@ -7,6 +7,7 @@ import queue
 import sys
 import threading
 import webbrowser
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -14,26 +15,65 @@ from logging.handlers import RotatingFileHandler
 from typing import Callable
 
 from command_worker import CommandWorker
-from paths import ICON_FILE, LOG_FILE
+from paths import ICON_FILE, LEGACY_SETTINGS_FILE, LOG_FILE, SETTINGS_FILE, USER_FOLDER_MODE
 from rcon import RCONAuthError, RCONClient, RCONConnectionError, RCONError
-from settings import MAX_SESSIONS, load_sessions, normalize_settings, save_sessions
+from settings import (
+    DEFAULT_SESSION_NAME,
+    MAX_SESSIONS,
+    SessionProfile,
+    SettingsError,
+    load_sessions,
+    migrate_legacy_settings,
+    parse_port,
+    save_sessions,
+)
 
 WIKI_LINK = str("https://github.com/GoobyFRS/Gooby_RCON/wiki")
 ISSUES_LINK = str("https://github.com/GoobyFRS/Gooby_RCON/issues")
 
+MAX_HISTORY_ENTRIES = 200
+MAX_CONSOLE_LINES = 5000
+MAX_UI_MESSAGES = 1000
+MAX_MESSAGES_PER_TICK = 100
+
 
 def setup_logging() -> logging.Logger:
-    """Create a rotating logger for the app in a stable directory."""
+    """Create a rotating file logger for the app.
+
+    The log folder is created if needed. If the log file cannot be opened, a
+    NullHandler is added and the app runs without file logging.
+
+    Returns:
+        The application logger.
+    """
     logger = logging.getLogger("gooby_rcon")
     if logger.handlers:
         return logger
 
     logger.setLevel(logging.DEBUG)
+    try:
+        handler = _open_log_handler()
+    except OSError:
+        logger.addHandler(logging.NullHandler())
+        return logger
+    logger.addHandler(handler)
+    return logger
+
+
+def _open_log_handler() -> RotatingFileHandler:
+    """Create the log folder and open the rotating log file.
+
+    Returns:
+        A file handler that writes to LOG_FILE.
+
+    Raises:
+        OSError: If the folder cannot be created or the file cannot be opened.
+    """
+    LOG_FILE.parent.mkdir(mode=USER_FOLDER_MODE, parents=True, exist_ok=True)
     formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
     handler = RotatingFileHandler(LOG_FILE, maxBytes=1_048_576, backupCount=3, encoding="utf-8")
     handler.setFormatter(formatter)
-    logger.addHandler(handler)
-    return logger
+    return handler
 
 log = logging.getLogger("gooby_rcon")
 
@@ -110,7 +150,7 @@ class SessionPickerDialog(tk.Toplevel):
     def __init__(
         self,
         parent: tk.Misc,
-        sessions: list[dict],
+        sessions: list[SessionProfile],
         active_index: int,
         on_select: Callable[[int], bool],
         on_edit: Callable[[int], None],
@@ -165,7 +205,7 @@ class SessionPickerDialog(tk.Toplevel):
             session = (
                 self._sessions[session_index]
                 if has_session
-                else normalize_settings({}, f"Session {session_index + 1}")
+                else SessionProfile(session_name=f"Session {session_index + 1}")
             )
             row_frame = tk.Frame(self._rows_frame, bg=MC_PANEL)
             row_frame.pack(fill="x", pady=3)
@@ -191,7 +231,7 @@ class SessionPickerDialog(tk.Toplevel):
 
             tk.Button(
                 row_frame,
-                text=session["session_name"] if has_session else "Empty Session",
+                text=session.session_name if has_session else "Empty Session",
                 command=lambda index=session_index: self._select(index),
                 bg=MC_INPUT_BG,
                 fg=MC_TEXT,
@@ -230,13 +270,11 @@ class SessionPickerDialog(tk.Toplevel):
         if self._on_select(session_index):
             self.destroy()
 
-    def update_session(self, session_index: int, settings: dict) -> None:
+    def update_session(self, session_index: int, profile: SessionProfile) -> None:
         """Update a profile row after editing."""
         while len(self._sessions) <= session_index:
-            self._sessions.append(
-                normalize_settings({}, f"Session {len(self._sessions) + 1}")
-            )
-        self._sessions[session_index] = settings
+            self._sessions.append(SessionProfile(session_name=f"Session {len(self._sessions) + 1}"))
+        self._sessions[session_index] = profile
         self._build_rows()
 
     def _center(self, parent: tk.Misc) -> None:
@@ -249,7 +287,12 @@ class SessionPickerDialog(tk.Toplevel):
 
 class OptionsDialog(tk.Toplevel):
     """Modal dialog for configuring a connection profile."""
-    def __init__(self, parent: tk.Misc, settings: dict, on_save):
+    def __init__(
+        self,
+        parent: tk.Misc,
+        profile: SessionProfile,
+        on_save: Callable[[SessionProfile], None],
+    ):
         """Create the settings dialog and build its fields."""
         super().__init__(parent)
         self.title("Options")
@@ -268,6 +311,12 @@ class OptionsDialog(tk.Toplevel):
         ]
 
         pad = {"padx": 12, "pady": 6}
+        initial_values = {
+            "session_name": profile.session_name,
+            "host": profile.host,
+            "port": str(profile.port),
+            "password": profile.password,
+        }
 
         tk.Label(
             self,
@@ -285,7 +334,7 @@ class OptionsDialog(tk.Toplevel):
                 **pad,
             )
 
-            var = tk.StringVar(value=settings.get(key, ""))
+            var = tk.StringVar(value=initial_values[key])
             self._vars[key] = var
 
             show = "*" if secret else ""
@@ -338,19 +387,23 @@ class OptionsDialog(tk.Toplevel):
         self._center(parent)
 
     def _save(self) -> None:
-        """Validate the edited values and persist them via the callback."""
-        data = {key: value.get().strip() for key, value in self._vars.items()}
-        if not data["host"]:
+        """Validate the edited values and pass a new profile to the callback."""
+        host = self._vars["host"].get().strip()
+        if not host:
             messagebox.showerror("Validation", "Host cannot be empty.", parent=self)
             return
         try:
-            port = int(data["port"])
-            if not (1 <= port <= 65535):
-                raise ValueError
+            port = parse_port(self._vars["port"].get())
         except ValueError:
             messagebox.showerror("Validation", "Port must be 1–65535.", parent=self)
             return
-        self._on_save(data)
+        profile = SessionProfile(
+            session_name=self._vars["session_name"].get().strip() or DEFAULT_SESSION_NAME,
+            host=host,
+            port=port,
+            password=self._vars["password"].get(),
+        )
+        self._on_save(profile)
         self.destroy()
 
     def _center(self, parent: tk.Misc) -> None:
@@ -364,8 +417,13 @@ class GoobyRCON(tk.Tk):
     """Main application window."""
     POLL_INTERVAL_MS = 100
 
-    def __init__(self):
-        """Initialize the main UI, state, and background queues."""
+    def __init__(self, migration_notice: str | None = None):
+        """Initialize the main UI, state, and background queues.
+
+        Args:
+            migration_notice: Console line about moving the old settings file.
+                None when there is nothing to report.
+        """
         super().__init__()
         self.title("Gooby_RCON")
         self.geometry("900x600")
@@ -375,12 +433,12 @@ class GoobyRCON(tk.Tk):
         self._protocol_on_delete()
 
         self._sessions, self._active_session_index = load_sessions()
-        self._settings = self._sessions[self._active_session_index]
+        self._settings: SessionProfile = self._sessions[self._active_session_index]
         self._rcon: RCONClient | None = None
         self._command_worker: CommandWorker | None = None
         self._state = ConnectionState.DISCONNECTED
-        self._ui_queue: queue.Queue[UiMessage] = queue.Queue()
-        self._history: list[str] = []
+        self._ui_queue: queue.Queue[UiMessage] = queue.Queue(maxsize=MAX_UI_MESSAGES)
+        self._history: deque[str] = deque(maxlen=MAX_HISTORY_ENTRIES)
         self._hist_idx = -1
 
         self._build_menu()
@@ -390,6 +448,8 @@ class GoobyRCON(tk.Tk):
 
         self._log_to_console("Gooby RCON started. Go to Options → Options to configure your server.\n", 
                              color=MC_GRAY,)
+        if migration_notice is not None:
+            self._log_to_console(f"{migration_notice}\n", color=MC_GOLD)
         log.info("Application started.")
 
     def _set_window_icon(self) -> None:
@@ -561,11 +621,29 @@ class GoobyRCON(tk.Tk):
 
         self._active_session_index = session_index
         self._settings = self._sessions[session_index]
-        save_sessions(self._sessions, self._active_session_index)
+        self._save_profiles()
         self._log_to_console(
-            f"Selected session: {self._settings['session_name']}\n",
+            f"Selected session: {self._settings.session_name}\n",
             color=MC_GOLD,
         )
+        return True
+
+    def _save_profiles(self) -> bool:
+        """Save every profile and the active index, showing an error dialog on failure.
+
+        Returns:
+            True if the file was written. False if the save failed; the change
+            is still used for the rest of this run.
+        """
+        try:
+            save_sessions(self._sessions, self._active_session_index)
+        except SettingsError as exc:
+            messagebox.showerror(
+                "Save Failed",
+                f"{exc}\n\nThe change is kept until Gooby_RCON closes.",
+                parent=self,
+            )
+            return False
         return True
 
     def _edit_session(
@@ -575,18 +653,18 @@ class GoobyRCON(tk.Tk):
     ) -> None:
         """Open the editor for one saved or unused session slot."""
         if session_index < len(self._sessions):
-            settings = self._sessions[session_index]
+            profile = self._sessions[session_index]
         else:
-            settings = normalize_settings({}, f"Session {session_index + 1}")
+            profile = SessionProfile(session_name=f"Session {session_index + 1}")
 
-        def on_save(new_settings: dict) -> None:
-            picker.update_session(session_index, new_settings)
-            save_sessions(self._sessions, self._active_session_index)
+        def on_save(new_profile: SessionProfile) -> None:
+            picker.update_session(session_index, new_profile)
             if session_index == self._active_session_index:
-                self._settings = new_settings
-            self._log_to_console("Session saved.\n", color=MC_GOLD)
+                self._settings = new_profile
+            if self._save_profiles():
+                self._log_to_console("Session saved.\n", color=MC_GOLD)
 
-        OptionsDialog(picker, settings, on_save)
+        OptionsDialog(picker, profile, on_save)
     # ── Connection Management
     def _toggle_connection(self):
         """Connect or disconnect based on the current connection state."""
@@ -597,17 +675,12 @@ class GoobyRCON(tk.Tk):
 
     def _connect(self):
         """Attempt to establish an RCON connection using the saved settings."""
-        host = self._settings.get("host", "").strip()
-        port_str = self._settings.get("port", "25575").strip()
-        password = self._settings.get("password", "").strip()
+        host = self._settings.host
+        port = self._settings.port
+        password = self._settings.password
 
         if not host:
             messagebox.showerror("Config Error", "No host configured.\nGo to Options → Options.")
-            return
-        try:
-            port = int(port_str)
-        except ValueError:
-            messagebox.showerror("Config Error", f"Invalid port: {port_str!r}")
             return
 
         self._log_to_console(f"Connecting to {host}:{port}…\n", color=MC_YELLOW)
@@ -748,7 +821,11 @@ class GoobyRCON(tk.Tk):
 
     # ── Console Output Rendering
     def _log_to_console(self, text: str, color: str = MC_TEXT):
-        """Thread-safe: always call from UI thread only, or push to queue."""
+        """Append timestamped text to the console. Call from the UI thread only.
+
+        The view follows new output only if it was already at the bottom, so a
+        user reading older lines is not interrupted.
+        """
         timestamp = datetime.now().strftime("[%H:%M:%S] ")
         tag_map = {
             MC_GREEN:  "green",
@@ -760,12 +837,27 @@ class GoobyRCON(tk.Tk):
             MC_TEXT:   "white",
         }
         tag = tag_map.get(color, "white")
+        was_at_bottom = self._console.yview()[1] >= 1.0
 
         self._console.config(state="normal")
         self._console.insert("end", timestamp, "gray")
         self._console.insert("end", text, tag)
+        self._trim_console()
         self._console.config(state="disabled")
-        self._console.see("end")
+        if was_at_bottom:
+            self._console.see("end")
+
+    def _trim_console(self) -> None:
+        """Delete all console lines beyond MAX_CONSOLE_LINES, oldest first.
+
+        The console must be in the normal state. One message can add thousands
+        of lines, so every excess line is removed in a single delete.
+        """
+        line_count = int(self._console.index("end-1c").split(".")[0])
+        excess_lines = line_count - MAX_CONSOLE_LINES
+        if excess_lines <= 0:
+            return
+        self._console.delete("1.0", f"{excess_lines + 1}.0")
 
     def _clear_console(self):
         """Clear the visible console text while preserving the UI state."""
@@ -781,12 +873,13 @@ class GoobyRCON(tk.Tk):
         self.after(self.POLL_INTERVAL_MS, self._schedule_queue_drain)
 
     def _drain_queue(self):
-        """Process queued UI messages from background threads."""
-        try:
-            while True:
-                self._handle_message(self._ui_queue.get_nowait())
-        except queue.Empty:
-            pass
+        """Handle up to MAX_MESSAGES_PER_TICK queued messages, so one tick cannot freeze the window."""
+        for _ in range(MAX_MESSAGES_PER_TICK):
+            try:
+                message = self._ui_queue.get_nowait()
+            except queue.Empty:
+                return
+            self._handle_message(message)
 
     def _handle_message(self, message: UiMessage) -> None:
         """Dispatch background thread updates to the appropriate UI behavior.
@@ -833,10 +926,24 @@ class GoobyRCON(tk.Tk):
         self.destroy()
 
 # ── Application Entry Point
+def _migration_notice() -> str | None:
+    """Move legacy settings and describe the result for the console.
+
+    Returns:
+        A line saying the settings moved, or that an old file was left behind.
+        None if there was no old file.
+    """
+    if migrate_legacy_settings():
+        return f"Settings moved to {SETTINGS_FILE.parent}"
+    if LEGACY_SETTINGS_FILE.exists() and LEGACY_SETTINGS_FILE != SETTINGS_FILE:
+        return f"Old settings file not used: {LEGACY_SETTINGS_FILE}. It may contain passwords. See {LOG_FILE} for details."
+    return None
+
+
 def main() -> None:
-    """Configure logging and run the Gooby_RCON window."""
+    """Configure logging, move legacy settings and run the Gooby_RCON window."""
     setup_logging()
-    app = GoobyRCON()
+    app = GoobyRCON(migration_notice=_migration_notice())
     app.mainloop()
 
 

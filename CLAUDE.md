@@ -36,7 +36,7 @@ Three layers: `rcon.py` holds `RCONClient` (protocol), `settings.py` holds `load
 
 ### Threading
 
-Only the main thread may touch Tkinter. Connecting runs in a short-lived daemon thread. Each connection has one `CommandWorker` thread that runs its commands one at a time in submission order, and its results reach `GoobyRCON._ui_queue` as `UiMessage` objects. The main thread drains that queue every 100 ms and dispatches in `_handle_message`. `UiMessage.kind` is `connected`, `connect_failed`, `response`, `error` or `disconnected`; new background work should add a kind there. Command results set `client`, and `_handle_message` ignores a message whose client is no longer the active one. `CommandWorker` stops itself after a lost connection, and `GoobyRCON._disconnect` stops it before closing the client. `RCONClient._lock` still serializes commands that overlap.
+Only the main thread may touch Tkinter. Connecting runs in a short-lived daemon thread. Each connection has one `CommandWorker` thread that runs its commands one at a time in submission order, and its results reach `GoobyRCON._ui_queue` as `UiMessage` objects. `_ui_queue` is bounded by `MAX_UI_MESSAGES`, so worker threads may block on `put`. The UI thread never puts to it. The main thread drains at most `MAX_MESSAGES_PER_TICK` messages every 100 ms and dispatches each in `_handle_message`. The console is capped at `MAX_CONSOLE_LINES` by `_trim_console`, and `_history` is a deque capped at `MAX_HISTORY_ENTRIES`. `UiMessage.kind` is `connected`, `connect_failed`, `response`, `error` or `disconnected`; new background work should add a kind there. Command results set `client`, and `_handle_message` ignores a message whose client is no longer the active one. `CommandWorker` stops itself after a lost connection, and `GoobyRCON._disconnect` stops it before closing the client. `RCONClient._lock` still serializes commands that overlap.
 
 ### RCON protocol
 
@@ -50,10 +50,11 @@ Minecraft Java Edition is the primary target, but Source Engine compatibility mu
 
 ### Settings and files
 
-- `gooby_rcon_settings.json` and `gooby_rcon.log` are written to `APP_ROOT`: the repo root from source, or the executable's folder when frozen. Bundled assets resolve through `ASSET_DIR` (`sys._MEIPASS` when frozen).
+- `paths.py` gives the per-user locations. `SETTINGS_FILE` comes from `user_config_dir()` and `LOG_FILE` from `user_log_dir()`: `%LOCALAPPDATA%\Gooby_RCON` on Windows, `~/Library/Application Support/Gooby_RCON` and `~/Library/Logs/Gooby_RCON` on macOS, and `$XDG_CONFIG_HOME` and `$XDG_STATE_HOME` (defaults `~/.config` and `~/.local/state`) on Linux. Only absolute environment values are used. Nothing is written beside the executable. `LEGACY_SETTINGS_FILE` is the 0.9.5 file in `APP_ROOT`, the repo root from source or the executable's folder when frozen. Bundled assets resolve through `ASSET_DIR` (`sys._MEIPASS` when frozen).
 - The settings file holds passwords in plaintext and is gitignored. Do not read out, modify or commit a developer's copy.
-- Importing `rcon`, `settings` or `paths` creates no files. The log file is created only when `app.main()` calls `setup_logging()`.
-- The format is `{"sessions": [...], "active_session": n}`, up to `MAX_SESSIONS` (5). `normalize_settings` also accepts the older single-profile format and its `username` key, and drops keys missing from `DEFAULT_SETTINGS`, so new profile fields must be added there.
+- Importing `rcon`, `settings` or `paths` creates no files or folders. `app.main()` calls `setup_logging()`, which creates the log folder, then `migrate_legacy_settings()`, which moves a 0.9.5 file into the settings folder. `save_sessions` creates the settings folder when it writes. If the log file cannot be opened, logging falls back to a `NullHandler`.
+- The format is `{"sessions": [...], "active_session": n}`, up to `MAX_SESSIONS` (5). Profiles are `SessionProfile` objects. `SessionProfile.from_dict` falls back to defaults for invalid fields, and still accepts the older single-profile format and its `username` key. `to_dict` writes the port as a string so version 0.9.5 can read the file.
+- A damaged settings file (invalid JSON, invalid UTF-8, or not an object) is renamed to `gooby_rcon_settings.json.corrupt`. Saves write a temporary file and then `os.replace` it in. A failed save raises `SettingsError`, and the GUI shows it without printing "Session saved."
 - Sessions cannot be switched while connected or connecting.
 
 ## Minecraft context
