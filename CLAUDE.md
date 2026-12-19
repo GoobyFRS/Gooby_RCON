@@ -44,7 +44,7 @@ Minecraft Java Edition is the primary target, but Source Engine compatibility mu
 
 - `_recv` has no explicit end-of-response marker: it keeps reading while packets are 4096 bytes or longer, and treats a shorter one as the last.
 - Response IDs are checked only for auth failure (`-1`), not matched to the request, so an unread or late packet shifts every later response.
-- `connect` reads one response to the auth packet. Source servers can send an empty response packet before the auth result, which this does not handle.
+- `connect` reads up to `MAX_AUTH_PACKETS` (4) packets after the auth request and skips any whose type is not 2. Source servers send an empty type 0 packet before the auth result, which this handles.
 - A socket timeout during a command surfaces as `error`, not `disconnected`, and leaves the socket open.
 
 ### Settings and files

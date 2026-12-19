@@ -24,6 +24,7 @@ class RCONClient:
     PACKET_COMMAND = 2
     PACKET_RESPONSE = 0
     AUTH_FAIL_ID = -1
+    MAX_AUTH_PACKETS = 4
 
     def __init__(self, host: str, port: int, password: str, timeout: float = 10.0):
         self.host = host
@@ -36,7 +37,13 @@ class RCONClient:
         self._recv_buffer = bytearray()
 
     def connect(self) -> None:
-        """Open the socket and authenticate with the server."""
+        """Open the socket and authenticate with the server.
+
+        Raises:
+            RCONConnectionError: If the socket cannot be opened or the login reply is unexpected.
+            RCONAuthError: If the server rejects the password.
+            TimeoutError: If the server does not answer the login within the timeout.
+        """
         log.info(f"Connecting to {self.host}:{self.port}")
         try:
             self._sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
@@ -45,11 +52,11 @@ class RCONClient:
             log.error(f"Connection failed: {exc}")
             raise RCONConnectionError(f"Cannot connect to {self.host}:{self.port} — {exc}") from exc
 
-        resp_id, resp_type, _ = self._send(self.PACKET_AUTH, self.password)
-        if resp_id == self.AUTH_FAIL_ID or resp_type == self.AUTH_FAIL_ID:
-            log.error("RCON authentication failed — wrong password?")
+        try:
+            self._authenticate()
+        except BaseException:
             self.close()
-            raise RCONAuthError("Authentication failed. Check your RCON password.")
+            raise
         log.info("RCON authenticated successfully.")
 
     def close(self) -> None:
@@ -74,21 +81,53 @@ class RCONClient:
         if not self.connected:
             raise RCONConnectionError("Not connected.")
         with self._lock:
-            _, _, payload = self._send(self.PACKET_COMMAND, cmd)
+            self._send_packet(self.PACKET_COMMAND, cmd)
+            _, _, payload = self._recv()
             return payload
+
+    def _authenticate(self) -> None:
+        """Send the password and read replies until the login result arrives.
+
+        Raises:
+            RCONAuthError: If the server replies to the login with the failure ID.
+            RCONConnectionError: If the login reply has an unexpected ID, or no
+                login reply arrives within MAX_AUTH_PACKETS packets.
+        """
+        request_id = self._send_packet(self.PACKET_AUTH, self.password)
+        for _ in range(self.MAX_AUTH_PACKETS):
+            resp_id, resp_type, _ = self._recv()
+            if resp_type != self.PACKET_AUTH_RESP:
+                continue
+            if resp_id == self.AUTH_FAIL_ID:
+                log.error("RCON authentication failed — wrong password?")
+                raise RCONAuthError("Authentication failed. Check your RCON password.")
+            if resp_id == request_id:
+                return
+            log.error(f"Unexpected RCON login reply ID {resp_id} from {self.host}:{self.port}")
+            raise RCONConnectionError("Unexpected reply to RCON login.")
+        log.error(f"No RCON login reply from {self.host}:{self.port} in {self.MAX_AUTH_PACKETS} packets")
+        raise RCONConnectionError("No RCON login reply from server.")
 
     def _next_id(self) -> int:
         """Return the next request id in a monotonically increasing cycle."""
         self._req_id = (self._req_id % 0x7FFFFFFF) + 1
         return self._req_id
 
-    def _send(self, pkt_type: int, payload: str):
-        """Encode a packet, send it, and return the server response."""
+    def _send_packet(self, pkt_type: int, payload: str) -> int:
+        """Encode and send one packet without reading any reply.
+
+        Args:
+            pkt_type: RCON packet type, such as PACKET_AUTH or PACKET_COMMAND.
+            payload: Text body of the packet.
+
+        Returns:
+            The request ID placed in the packet.
+        """
         req_id = self._next_id()
         encoded = payload.encode("utf-8")
         data = struct.pack("<ii", req_id, pkt_type) + encoded + b"\x00\x00"
         self._sock.sendall(struct.pack("<i", len(data)) + data)
-        return self._recv()
+        return req_id
 
     def _recv(self):
         """Read one Source RCON packet or a fragmented multi-packet response."""
