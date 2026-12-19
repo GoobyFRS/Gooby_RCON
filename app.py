@@ -15,7 +15,6 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Callable
 
-BUILDID = str("0.9.5")
 WIKI_LINK = str("https://github.com/GoobyFRS/Gooby_RCON/wiki")
 ISSUES_LINK = str("https://github.com/GoobyFRS/Gooby_RCON/issues")
 APP_ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
@@ -514,7 +513,7 @@ class GoobyRCON(tk.Tk):
     def __init__(self):
         """Initialize the main UI, state, and background queues."""
         super().__init__()
-        self.title(f"Gooby_RCON — v{BUILDID}")
+        self.title("Gooby_RCON")
         self.geometry("900x600")
         self.minsize(700, 450)
         self.configure(bg=MC_BG)

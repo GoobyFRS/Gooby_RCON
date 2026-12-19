@@ -31,28 +31,6 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
-      - name: Read app version
-        shell: pwsh
-        run: |
-          $version = python -c 'import ast, pathlib
-          source = pathlib.Path("app.py").read_text(encoding="utf-8")
-          tree = ast.parse(source)
-          version = ""
-          for node in tree.body:
-              if isinstance(node, ast.Assign):
-                  for target in node.targets:
-                      if isinstance(target, ast.Name) and target.id == "BUILDID":
-                          if isinstance(node.value, ast.Constant):
-                              version = str(node.value.value)
-                          elif isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) and node.value.func.id == "str" and node.value.args and isinstance(node.value.args[0], ast.Constant):
-                              version = str(node.value.args[0].value)
-                          break
-          print(version)'
-          if (-not $version) {
-            throw "Could not determine app version from app.py"
-          }
-          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
       - name: Build Gooby RCON EXE
         shell: pwsh
         run: |
@@ -62,8 +40,8 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ env.VERSION }}
-          name: Gooby RCON v${{ env.VERSION }}
+          tag_name: build-${{ github.run_number }}
+          name: Gooby RCON build ${{ github.run_number }}
           files: dist/Gooby_RCON.exe
           draft: false
           prerelease: false

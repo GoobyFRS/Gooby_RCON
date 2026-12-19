@@ -5,9 +5,7 @@ Source Engine servers over the Source-style RCON protocol. It provides a
 console-style interface for sending commands, reading server output, and
 managing servers without opening the full server GUI.
 
-**Current Version:** 0.9.5
-
-**Build Date:** 2026.12.14
+Download the latest build from [Releases](https://github.com/GoobyFRS/Gooby_RCON/releases/latest).
 
 ## Project Setup
 
