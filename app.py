@@ -4,7 +4,6 @@ import tkinter as tk
 from tkinter import scrolledtext, messagebox, simpledialog
 import logging
 import queue
-import sys
 import threading
 import webbrowser
 from collections import deque
@@ -12,30 +11,44 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from logging.handlers import RotatingFileHandler
-from typing import Callable
 
 from command_worker import CommandWorker
+from dialogs import OptionsDialog, SessionPickerDialog
 from paths import ICON_FILE, LEGACY_SETTINGS_FILE, LOG_FILE, SETTINGS_FILE, USER_FOLDER_MODE
 from rcon import RCONAuthError, RCONClient, RCONConnectionError, RCONError
 from settings import (
-    DEFAULT_SESSION_NAME,
-    MAX_SESSIONS,
     SessionProfile,
     SettingsError,
     load_sessions,
     migrate_legacy_settings,
-    parse_port,
     save_sessions,
 )
+from theme import (
+    FONT_BOLD,
+    FONT_CONSOLE,
+    FONT_UI,
+    MC_AQUA,
+    MC_BG,
+    MC_BORDER,
+    MC_CONSOLE,
+    MC_GOLD,
+    MC_GRAY,
+    MC_GREEN,
+    MC_INPUT_BG,
+    MC_PANEL,
+    MC_RED,
+    MC_TEXT,
+    MC_YELLOW,
+    make_button,
+)
 
-WIKI_LINK = str("https://github.com/GoobyFRS/Gooby_RCON/wiki")
-ISSUES_LINK = str("https://github.com/GoobyFRS/Gooby_RCON/issues")
+WIKI_LINK = "https://github.com/GoobyFRS/Gooby_RCON/wiki"
+ISSUES_LINK = "https://github.com/GoobyFRS/Gooby_RCON/issues"
 
 MAX_HISTORY_ENTRIES = 200
 MAX_CONSOLE_LINES = 5000
 MAX_UI_MESSAGES = 1000
 MAX_MESSAGES_PER_TICK = 100
-SAVE_PASSWORD_LABEL = "Save password (stored unencrypted on this computer)"
 
 
 def setup_logging() -> logging.Logger:
@@ -76,24 +89,8 @@ def _open_log_handler() -> RotatingFileHandler:
     handler.setFormatter(formatter)
     return handler
 
-log = logging.getLogger("gooby_rcon")
 
-# GUI
-MC_BG        = "#1a1a1a"       # deep dark background
-MC_CONSOLE   = "#0d0d0d"       # console pane
-MC_TEXT      = "#e0e0e0"       # main text
-MC_GREEN     = "#55ff55"       # Minecraft lime
-MC_YELLOW    = "#ffff55"       # Minecraft yellow
-MC_RED       = "#ff5555"       # Minecraft red
-MC_AQUA      = "#55ffff"       # Minecraft aqua
-MC_GRAY      = "#aaaaaa"       # Minecraft gray
-MC_GOLD      = "#ffaa00"       # status / accent
-MC_PANEL     = "#252525"       # panel bg
-MC_BORDER    = "#3a3a3a"       # border
-MC_INPUT_BG  = "#111111"       # command input bg
-FONT_CONSOLE = ("Courier New", 10)
-FONT_UI      = ("Segoe UI", 10) if sys.platform == "win32" else ("DejaVu Sans", 10)
-FONT_BOLD    = ("Segoe UI", 10, "bold") if sys.platform == "win32" else ("DejaVu Sans", 10, "bold")
+log = logging.getLogger("gooby_rcon")
 
 
 class ConnectionState(Enum):
@@ -146,303 +143,11 @@ class UiMessage:
     client: RCONClient | None = None
 
 
-class SessionPickerDialog(tk.Toplevel):
-    """Display saved connection profiles and their edit controls."""
-
-    def __init__(
-        self,
-        parent: tk.Misc,
-        sessions: list[SessionProfile],
-        active_index: int,
-        on_select: Callable[[int], bool],
-        on_edit: Callable[[int], None],
-    ):
-        """Create a picker for up to five connection profiles."""
-        super().__init__(parent)
-        self.title("Select Session")
-        self.resizable(False, False)
-        self.configure(bg=MC_PANEL)
-        self.grab_set()
-
-        self._sessions = sessions
-        self._active_index = active_index
-        self._on_select = on_select
-        self._on_edit = on_edit
-
-        tk.Label(
-            self,
-            text="Select RCON Session",
-            bg=MC_PANEL,
-            fg=MC_GOLD,
-            font=(*FONT_BOLD[:2], "bold"),
-        ).pack(pady=(14, 8), padx=14)
-
-        self._rows_frame = tk.Frame(self, bg=MC_PANEL)
-        self._rows_frame.pack(fill="x", padx=12)
-        self._build_rows()
-
-        tk.Button(
-            self,
-            text="Close",
-            command=self.destroy,
-            bg=MC_BORDER,
-            fg=MC_TEXT,
-            activebackground="#555",
-            font=FONT_UI,
-            relief="flat",
-            padx=18,
-            pady=4,
-            cursor="hand2",
-        ).pack(pady=(10, 14))
-
-        self._center(parent)
-
-    def _build_rows(self) -> None:
-        """Build the five session rows."""
-        for child in self._rows_frame.winfo_children():
-            child.destroy()
-
-        for session_index in range(MAX_SESSIONS):
-            has_session = session_index < len(self._sessions)
-            session = (
-                self._sessions[session_index]
-                if has_session
-                else SessionProfile(session_name=f"Session {session_index + 1}")
-            )
-            row_frame = tk.Frame(self._rows_frame, bg=MC_PANEL)
-            row_frame.pack(fill="x", pady=3)
-
-            icon_color = MC_GREEN if session_index == self._active_index else MC_GRAY
-            tk.Button(
-                row_frame,
-                text="●",
-                command=lambda index=session_index: self._select(index),
-                bg=MC_PANEL,
-                fg=icon_color,
-                activebackground=MC_PANEL,
-                activeforeground=icon_color,
-                font=FONT_BOLD,
-                width=2,
-                relief="flat",
-                borderwidth=0,
-                highlightthickness=0,
-                padx=0,
-                pady=0,
-                cursor="hand2",
-            ).pack(side="left", padx=(0, 6))
-
-            tk.Button(
-                row_frame,
-                text=session.session_name if has_session else "Empty Session",
-                command=lambda index=session_index: self._select(index),
-                bg=MC_INPUT_BG,
-                fg=MC_TEXT,
-                activebackground=MC_GREEN,
-                activeforeground="#000",
-                anchor="w",
-                font=FONT_UI,
-                relief="flat",
-                width=25,
-                padx=10,
-                pady=5,
-                cursor="hand2",
-            ).pack(side="left", fill="x", expand=True)
-
-            tk.Button(
-                row_frame,
-                text="✎",
-                command=lambda index=session_index: self._on_edit(index),
-                bg=MC_PANEL,
-                fg=MC_GOLD,
-                activebackground=MC_BORDER,
-                activeforeground=MC_GOLD,
-                font=FONT_BOLD,
-                relief="flat",
-                width=3,
-                padx=4,
-                pady=4,
-                cursor="hand2",
-            ).pack(side="right", padx=(6, 0))
-
-    def _select(self, session_index: int) -> None:
-        """Select a saved profile or edit an unused slot."""
-        if session_index >= len(self._sessions):
-            self._on_edit(session_index)
-            return
-        if self._on_select(session_index):
-            self.destroy()
-
-    def update_session(self, session_index: int, profile: SessionProfile) -> None:
-        """Update a profile row after editing."""
-        while len(self._sessions) <= session_index:
-            self._sessions.append(SessionProfile(session_name=f"Session {len(self._sessions) + 1}"))
-        self._sessions[session_index] = profile
-        self._build_rows()
-
-    def _center(self, parent: tk.Misc) -> None:
-        """Center the dialog over its parent window."""
-        self.update_idletasks()
-        center_x = parent.winfo_x() + (parent.winfo_width() - self.winfo_width()) // 2
-        center_y = parent.winfo_y() + (parent.winfo_height() - self.winfo_height()) // 2
-        self.geometry(f"+{center_x}+{center_y}")
-
-
-class OptionsDialog(tk.Toplevel):
-    """Modal dialog for configuring a connection profile."""
-    def __init__(
-        self,
-        parent: tk.Misc,
-        profile: SessionProfile,
-        on_save: Callable[[SessionProfile], None],
-    ):
-        """Create the settings dialog and build its fields."""
-        super().__init__(parent)
-        self.title("Options")
-        self.resizable(False, False)
-        self.configure(bg=MC_PANEL)
-        self.grab_set()
-
-        self._on_save = on_save
-        self._vars: dict[str, tk.StringVar] = {}
-
-        fields = [
-            ("Session Name", "session_name", False),
-            ("Host / IP", "host", False),
-            ("Port", "port", False),
-            ("Password", "password", True),
-        ]
-
-        pad = {"padx": 12, "pady": 6}
-        initial_values = {
-            "session_name": profile.session_name,
-            "host": profile.host,
-            "port": str(profile.port),
-            "password": profile.password,
-        }
-
-        tk.Label(
-            self,
-            text="RCON Connection Settings",
-            bg=MC_PANEL,
-            fg=MC_GOLD,
-            font=(*FONT_BOLD[:2], "bold"),
-        ).grid(row=0, column=0, columnspan=2, pady=(14, 8), padx=12)
-
-        self._save_password_var = tk.BooleanVar(value=profile.save_password)
-
-        for row_index, (label, key, secret) in enumerate(fields, start=1):
-            tk.Label(self, text=f"{label}:", bg=MC_PANEL, fg=MC_TEXT, font=FONT_UI).grid(
-                row=row_index,
-                column=0,
-                sticky="e",
-                **pad,
-            )
-
-            var = tk.StringVar(value=initial_values[key])
-            self._vars[key] = var
-
-            show = "*" if secret else ""
-            entry = tk.Entry(
-                self,
-                textvariable=var,
-                show=show,
-                width=28,
-                bg=MC_INPUT_BG,
-                fg=MC_TEXT,
-                insertbackground=MC_GREEN,
-                relief="flat",
-                highlightthickness=1,
-                highlightcolor=MC_GREEN,
-                highlightbackground=MC_BORDER,
-                font=FONT_CONSOLE,)
-            entry.grid(row=row_index, column=1, sticky="w", **pad)
-
-        self._build_save_password_checkbox(len(fields) + 1)
-
-        btn_frame = tk.Frame(self, bg=MC_PANEL)
-        btn_frame.grid(row=len(fields) + 2, column=0, columnspan=2, pady=(4, 14))
-
-        tk.Button(
-            btn_frame,
-            text="Save",
-            command=self._save,
-            bg=MC_GREEN,
-            fg="#000000",
-            activebackground="#33cc33",
-            font=FONT_BOLD,
-            relief="flat",
-            padx=18,
-            pady=4,
-            cursor="hand2",
-        ).pack(side="left", padx=8)
-
-        tk.Button(
-            btn_frame,
-            text="Cancel",
-            command=self.destroy,
-            bg=MC_BORDER,
-            fg=MC_TEXT,
-            activebackground="#555",
-            font=FONT_UI,
-            relief="flat",
-            padx=18,
-            pady=4,
-            cursor="hand2",
-        ).pack(side="left", padx=8)
-
-        self._center(parent)
-
-    def _build_save_password_checkbox(self, row: int) -> None:
-        """Add the checkbox that decides whether the password is written to disk.
-
-        Args:
-            row: Grid row for the checkbox.
-        """
-        tk.Checkbutton(
-            self,
-            text=SAVE_PASSWORD_LABEL,
-            variable=self._save_password_var,
-            bg=MC_PANEL,
-            fg=MC_TEXT,
-            selectcolor=MC_INPUT_BG,
-            activebackground=MC_PANEL,
-            activeforeground=MC_TEXT,
-            font=FONT_UI,
-        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=12, pady=(0, 4))
-
-    def _save(self) -> None:
-        """Validate the edited values and pass a new profile to the callback."""
-        host = self._vars["host"].get().strip()
-        if not host:
-            messagebox.showerror("Validation", "Host cannot be empty.", parent=self)
-            return
-        try:
-            port = parse_port(self._vars["port"].get())
-        except ValueError:
-            messagebox.showerror("Validation", "Port must be 1–65535.", parent=self)
-            return
-        profile = SessionProfile(
-            session_name=self._vars["session_name"].get().strip() or DEFAULT_SESSION_NAME,
-            host=host,
-            port=port,
-            password=self._vars["password"].get(),
-            save_password=self._save_password_var.get(),
-        )
-        self._on_save(profile)
-        self.destroy()
-
-    def _center(self, parent: tk.Misc) -> None:
-        """Center the dialog over its parent window."""
-        self.update_idletasks()
-        center_x = parent.winfo_x() + (parent.winfo_width() - self.winfo_width()) // 2
-        center_y = parent.winfo_y() + (parent.winfo_height() - self.winfo_height()) // 2
-        self.geometry(f"+{center_x}+{center_y}")
-
 class GoobyRCON(tk.Tk):
     """Main application window."""
     POLL_INTERVAL_MS = 100
 
-    def __init__(self, migration_notice: str | None = None):
+    def __init__(self, migration_notice: str | None = None) -> None:
         """Initialize the main UI, state, and background queues.
 
         Args:
@@ -535,18 +240,17 @@ class GoobyRCON(tk.Tk):
         self._host_label = tk.Label(status_frame, text="", bg=MC_PANEL, fg=MC_GRAY, font=FONT_UI)
         self._host_label.pack(side="left", padx=4)
 
-        self._conn_btn = tk.Button(
+        self._conn_btn = make_button(
             status_frame,
-            text="Connect",
-            command=self._toggle_connection,
+            "Connect",
+            self._toggle_connection,
             bg=MC_GREEN,
             fg="#000000",
             activebackground="#33cc33",
             font=FONT_BOLD,
-            relief="flat",
             padx=14,
             pady=2,
-            cursor="hand2",)
+        )
         self._conn_btn.pack(side="right", padx=12, pady=4)
 
     def _build_console(self) -> None:
@@ -608,18 +312,16 @@ class GoobyRCON(tk.Tk):
         self._cmd_entry.bind("<Down>", self._history_down)
         self._cmd_entry.bind("<Tab>", lambda event: "break")
 
-        self._send_btn = tk.Button(
+        self._send_btn = make_button(
             input_frame,
-            text="Send",
-            command=self._on_send,
+            "Send",
+            self._on_send,
             bg=MC_GREEN,
             fg="#000000",
             activebackground="#33cc33",
             font=FONT_BOLD,
-            relief="flat",
             padx=16,
-            pady=4,
-            cursor="hand2",)
+        )
         self._send_btn.pack(side="right", padx=(0, 10))
 
         self._cmd_entry.focus_set()
@@ -694,14 +396,14 @@ class GoobyRCON(tk.Tk):
 
         OptionsDialog(picker, profile, on_save)
     # ── Connection Management
-    def _toggle_connection(self):
+    def _toggle_connection(self) -> None:
         """Connect or disconnect based on the current connection state."""
         if self._state is ConnectionState.CONNECTED:
             self._disconnect()
         elif self._state is ConnectionState.DISCONNECTED:
             self._connect()
 
-    def _connect(self):
+    def _connect(self) -> None:
         """Attempt to establish an RCON connection using the active profile.
 
         Asks for the password first if none is in memory. Cancelling, or
@@ -720,7 +422,7 @@ class GoobyRCON(tk.Tk):
         self._log_to_console(f"Connecting to {host}:{port}…\n", color=MC_YELLOW)
         self._set_state(ConnectionState.CONNECTING)
 
-        def _worker():
+        def _worker() -> None:
             try:
                 client = RCONClient(host, port, password)
                 client.connect()
@@ -786,7 +488,7 @@ class GoobyRCON(tk.Tk):
             self._save_profiles()
         self._password_was_prompted = False
 
-    def _disconnect(self):
+    def _disconnect(self) -> None:
         """Stop the command worker, close the active RCON session and reset the UI status."""
         if self._command_worker is not None:
             self._command_worker.stop()
@@ -800,7 +502,7 @@ class GoobyRCON(tk.Tk):
         self._set_state(ConnectionState.DISCONNECTED)
         self._log_to_console("Disconnected.\n", color=MC_YELLOW)
 
-    def _on_connected(self, client: RCONClient):
+    def _on_connected(self, client: RCONClient) -> None:
         """Update the app state after a successful RCON connection.
 
         Args:
@@ -857,7 +559,7 @@ class GoobyRCON(tk.Tk):
             self._host_label.config(text="")
 
     # ── User Command Sending
-    def _on_send(self, event=None):
+    def _on_send(self, event: tk.Event | None = None) -> str:
         """Submit the current command to the command worker and echo it once accepted.
 
         The entry keeps its text if the worker refuses the command.
@@ -882,7 +584,7 @@ class GoobyRCON(tk.Tk):
         return "break"
 
     # ── Command History
-    def _history_up(self, event):
+    def _history_up(self, event: tk.Event | None) -> str:
         """Move backward through the command history for the input box."""
         if not self._history:
             return "break"
@@ -894,7 +596,7 @@ class GoobyRCON(tk.Tk):
         self._cmd_entry.icursor("end")
         return "break"
 
-    def _history_down(self, event):
+    def _history_down(self, event: tk.Event | None) -> str:
         """Move forward through the command history or clear the input."""
         if self._hist_idx == -1:
             return "break"
@@ -908,7 +610,7 @@ class GoobyRCON(tk.Tk):
         return "break"
 
     # ── Console Output Rendering
-    def _log_to_console(self, text: str, color: str = MC_TEXT):
+    def _log_to_console(self, text: str, color: str = MC_TEXT) -> None:
         """Append timestamped text to the console. Call from the UI thread only.
 
         The view follows new output only if it was already at the bottom, so a
@@ -947,7 +649,7 @@ class GoobyRCON(tk.Tk):
             return
         self._console.delete("1.0", f"{excess_lines + 1}.0")
 
-    def _clear_console(self):
+    def _clear_console(self) -> None:
         """Clear the visible console text while preserving the UI state."""
         self._console.config(state="normal")
         self._console.delete("1.0", "end")
@@ -955,12 +657,12 @@ class GoobyRCON(tk.Tk):
         self._log_to_console("Console cleared.\n", color=MC_GRAY)
 
     # ── UI Queue Draining
-    def _schedule_queue_drain(self):
+    def _schedule_queue_drain(self) -> None:
         """Keep polling the UI work queue so background tasks can update the GUI."""
         self._drain_queue()
         self.after(self.POLL_INTERVAL_MS, self._schedule_queue_drain)
 
-    def _drain_queue(self):
+    def _drain_queue(self) -> None:
         """Handle up to MAX_MESSAGES_PER_TICK queued messages, so one tick cannot freeze the window."""
         for _ in range(MAX_MESSAGES_PER_TICK):
             try:
@@ -979,7 +681,7 @@ class GoobyRCON(tk.Tk):
             message: The message taken from the UI queue.
         """
         if message.client is not None and message.client is not self._rcon:
-            log.debug(f"Ignored {message.kind} message from an inactive connection")
+            log.debug("Ignored %s message from an inactive connection", message.kind)
             return
 
         if message.kind == "connected":
@@ -990,30 +692,30 @@ class GoobyRCON(tk.Tk):
 
         elif message.kind == "connect_failed":
             self._log_to_console(f"ERROR: {message.payload}\n", color=MC_RED)
-            log.error(f"UI error message: {message.payload}")
+            log.error("UI error message: %s", message.payload)
             self._set_state(ConnectionState.DISCONNECTED)
 
         elif message.kind == "auth_failed":
             self._log_to_console(f"ERROR: {message.payload}\n", color=MC_RED)
-            log.error(f"UI error message: {message.payload}")
+            log.error("UI error message: %s", message.payload)
             self._forget_unsaved_password()
             self._set_state(ConnectionState.DISCONNECTED)
 
         elif message.kind == "error":
             self._log_to_console(f"ERROR: {message.payload}\n", color=MC_RED)
-            log.error(f"UI error message: {message.payload}")
+            log.error("UI error message: %s", message.payload)
 
         elif message.kind == "disconnected":
             self._log_to_console(f"Lost connection: {message.payload}\n", color=MC_RED)
-            log.warning(f"Disconnected: {message.payload}")
+            log.warning("Disconnected: %s", message.payload)
             self._disconnect()
 
     # ── Cleanup and Exit Handling
-    def _protocol_on_delete(self):
+    def _protocol_on_delete(self) -> None:
         """Route the window-close action through the app exit handler."""
         self.protocol("WM_DELETE_WINDOW", self._on_exit)
 
-    def _on_exit(self):
+    def _on_exit(self) -> None:
         """Close the active connection and exit the application cleanly."""
         log.info("Exiting application.")
         self._disconnect()
