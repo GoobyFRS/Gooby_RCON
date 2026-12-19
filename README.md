@@ -58,10 +58,21 @@ up to five saved connection profiles.
 - Click the pencil button to edit a session.
 - Clicking an empty slot opens a new session editor.
 - Session profiles and the active session persist across restarts.
-- Existing single-profile settings migrate when the application saves them.
+- Settings from version 0.9.5, which were saved beside the app, move to the
+  per-user folder the first time this version starts. The console says so, and
+  the profiles appear as they were. If both the old and new files exist, both
+  are left alone and a warning is logged.
 
-Passwords are stored in the local settings file used by the application. Do not
-commit, share, or log that file.
+Settings and logs are stored in these per-user locations:
+
+| Platform | Settings file | Log file |
+| --- | --- | --- |
+| Windows | `%LOCALAPPDATA%\Gooby_RCON\gooby_rcon_settings.json` | `%LOCALAPPDATA%\Gooby_RCON\logs\gooby_rcon.log` |
+| macOS | `~/Library/Application Support/Gooby_RCON/gooby_rcon_settings.json` | `~/Library/Logs/Gooby_RCON/gooby_rcon.log` |
+| Linux | `$XDG_CONFIG_HOME/Gooby_RCON/gooby_rcon_settings.json` (default `~/.config`) | `$XDG_STATE_HOME/Gooby_RCON/gooby_rcon.log` (default `~/.local/state`) |
+
+Passwords are stored in the settings file without encryption. Do not commit,
+share, or log that file.
 
 ## Headless Linux Use
 

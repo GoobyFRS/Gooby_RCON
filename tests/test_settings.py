@@ -17,6 +17,7 @@ from settings import (
     SessionProfile,
     SettingsError,
     load_sessions,
+    migrate_legacy_settings,
     parse_port,
     save_sessions,
 )
@@ -464,6 +465,223 @@ class SaveSessionsTests(SettingsTestCase):
         save_sessions([make_session("Alpha")], 0)
 
         self.assertEqual(self.settings_path.stat().st_mode & 0o777, 0o600)
+
+
+class MigrationTests(unittest.TestCase):
+    """Moving the 0.9.5 settings file into the per-user folder."""
+
+    def setUp(self):
+        """Point both settings paths into a temporary folder, with the config folder not yet created."""
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.temp_folder = Path(temp_dir.name)
+        self.app_folder = self.temp_folder / "app"
+        self.app_folder.mkdir()
+        self.config_folder = self.temp_folder / "config"
+        self.legacy_path = self.app_folder / "gooby_rcon_settings.json"
+        self.settings_path = self.config_folder / "gooby_rcon_settings.json"
+        for name, target in (("SETTINGS_FILE", self.settings_path), ("LEGACY_SETTINGS_FILE", self.legacy_path)):
+            patcher = mock.patch.object(settings, name, target)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _write_legacy(self, content: bytes) -> None:
+        """Write the old settings file beside the app.
+
+        Args:
+            content: Bytes to store, which need not be valid JSON.
+        """
+        self.legacy_path.write_bytes(content)
+
+    def _legacy_profile_bytes(self) -> bytes:
+        """Return a 0.9.5-style settings file that holds a password.
+
+        Returns:
+            The encoded JSON content.
+        """
+        content = {
+            "sessions": [make_raw_session("Alpha", host="10.0.0.3")],
+            "active_session": 0,
+        }
+        return json.dumps(content).encode("utf-8")
+
+    def test_old_file_only_is_moved_with_identical_content(self):
+        """With only the old file present, its content is moved and the old file removed."""
+        legacy_bytes = self._legacy_profile_bytes()
+        self._write_legacy(legacy_bytes)
+
+        moved = migrate_legacy_settings()
+
+        self.assertTrue(moved)
+        self.assertEqual(self.settings_path.read_bytes(), legacy_bytes)
+        self.assertFalse(self.legacy_path.exists())
+
+    def test_profiles_survive_the_move(self):
+        """Profiles from the old file load from the new location after the move."""
+        self._write_legacy(self._legacy_profile_bytes())
+
+        migrate_legacy_settings()
+        sessions, active_index = load_sessions()
+
+        self.assertEqual(sessions, [make_session("Alpha", host="10.0.0.3")])
+        self.assertEqual(active_index, 0)
+
+    @unittest.skipIf(os.name == "nt", "POSIX folder modes are not meaningful on Windows")
+    def test_move_creates_config_folder_owner_only(self):
+        """The move creates the per-user folder with owner-only permissions."""
+        self._write_legacy(self._legacy_profile_bytes())
+
+        migrate_legacy_settings()
+
+        self.assertEqual(self.config_folder.stat().st_mode & 0o777, 0o700)
+
+    def test_new_file_only_returns_false_and_changes_nothing(self):
+        """With only the new file present, nothing is moved."""
+        self.config_folder.mkdir()
+        self.settings_path.write_bytes(b"new content")
+
+        moved = migrate_legacy_settings()
+
+        self.assertFalse(moved)
+        self.assertEqual(self.settings_path.read_bytes(), b"new content")
+
+    def test_neither_file_returns_false(self):
+        """With no settings files, nothing happens and no folder is created."""
+        self.assertFalse(migrate_legacy_settings())
+        self.assertFalse(self.config_folder.exists())
+
+    def test_both_files_are_left_and_warning_names_old_path(self):
+        """If both files exist, both are kept and the warning names the old file's path."""
+        self._write_legacy(b"old content")
+        self.config_folder.mkdir()
+        self.settings_path.write_bytes(b"new content")
+
+        with self.assertLogs(LOG_NAME, level=logging.WARNING) as captured:
+            moved = migrate_legacy_settings()
+
+        self.assertFalse(moved)
+        self.assertEqual(self.legacy_path.read_bytes(), b"old content")
+        self.assertEqual(self.settings_path.read_bytes(), b"new content")
+        self.assertIn(str(self.legacy_path), "\n".join(captured.output))
+
+    def test_same_file_does_nothing(self):
+        """If the old and new paths are the same file, nothing is moved or removed."""
+        self.config_folder.mkdir()
+        self.settings_path.write_bytes(b"same file")
+
+        with mock.patch.object(settings, "LEGACY_SETTINGS_FILE", self.settings_path):
+            moved = migrate_legacy_settings()
+
+        self.assertFalse(moved)
+        self.assertEqual(self.settings_path.read_bytes(), b"same file")
+
+    def test_damaged_old_file_is_moved_unparsed_and_then_quarantined(self):
+        """A damaged old file is moved as-is, and load_sessions then renames it to .corrupt."""
+        damaged_bytes = b'{"sessions": [ broken'
+        self._write_legacy(damaged_bytes)
+
+        moved = migrate_legacy_settings()
+        with self.assertLogs(LOG_NAME, level=logging.WARNING):
+            sessions, _ = load_sessions()
+
+        self.assertTrue(moved)
+        self.assertEqual(sessions, [SessionProfile()])
+        self.assertEqual((self.config_folder / "gooby_rcon_settings.json.corrupt").read_bytes(), damaged_bytes)
+
+    def test_read_failure_leaves_old_file_and_returns_false(self):
+        """If the old file cannot be read, it is left alone and no new file is written."""
+        self._write_legacy(self._legacy_profile_bytes())
+
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+            with self.assertLogs(LOG_NAME, level=logging.WARNING):
+                moved = migrate_legacy_settings()
+
+        self.assertFalse(moved)
+        self.assertTrue(self.legacy_path.exists())
+        self.assertFalse(self.settings_path.exists())
+
+    def test_non_utf8_old_file_is_left_in_place(self):
+        """An old file that is not UTF-8 cannot be read as text, so it is left in place."""
+        self._write_legacy(b"\xff\xfe")
+
+        with self.assertLogs(LOG_NAME, level=logging.WARNING):
+            moved = migrate_legacy_settings()
+
+        self.assertFalse(moved)
+        self.assertTrue(self.legacy_path.exists())
+
+    def test_write_failure_leaves_old_file_and_no_temporary_file(self):
+        """If the new file cannot be written, the old file stays and no temporary file remains."""
+        self._write_legacy(self._legacy_profile_bytes())
+
+        with mock.patch.object(settings.os, "fsync", side_effect=OSError("disk full")):
+            with self.assertLogs(LOG_NAME, level=logging.ERROR):
+                moved = migrate_legacy_settings()
+
+        self.assertFalse(moved)
+        self.assertTrue(self.legacy_path.exists())
+        self.assertEqual(list(self.config_folder.iterdir()), [])
+
+    def test_replace_failure_leaves_old_file(self):
+        """If os.replace fails, the old file stays and no new file appears."""
+        self._write_legacy(self._legacy_profile_bytes())
+
+        with mock.patch.object(settings.os, "replace", side_effect=OSError("replace denied")):
+            with self.assertLogs(LOG_NAME, level=logging.ERROR):
+                moved = migrate_legacy_settings()
+
+        self.assertFalse(moved)
+        self.assertTrue(self.legacy_path.exists())
+        self.assertFalse(self.settings_path.exists())
+
+    def test_folder_creation_failure_leaves_old_file(self):
+        """If the per-user folder cannot be created, the move fails and the old file stays."""
+        self._write_legacy(self._legacy_profile_bytes())
+
+        with mock.patch.object(Path, "mkdir", side_effect=PermissionError("denied")):
+            with self.assertLogs(LOG_NAME, level=logging.ERROR):
+                moved = migrate_legacy_settings()
+
+        self.assertFalse(moved)
+        self.assertTrue(self.legacy_path.exists())
+
+    def test_unlink_failure_returns_true_with_warning(self):
+        """If only the old file cannot be removed, the move still counts and a warning is logged."""
+        legacy_bytes = self._legacy_profile_bytes()
+        self._write_legacy(legacy_bytes)
+
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError("denied")):
+            with self.assertLogs(LOG_NAME, level=logging.WARNING) as captured:
+                moved = migrate_legacy_settings()
+
+        self.assertTrue(moved)
+        self.assertEqual(self.settings_path.read_bytes(), legacy_bytes)
+        output = "\n".join(captured.output)
+        self.assertIn("may contain passwords", output)
+        self.assertIn(str(self.legacy_path), output)
+
+    def test_migration_logs_never_contain_password(self):
+        """Read, write and delete failures log paths and error text, never the password."""
+        self._write_legacy(json.dumps({"password": SECRET_MARKER}).encode("utf-8"))
+
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError("denied")):
+            with self.assertLogs(LOG_NAME, level=logging.WARNING) as captured:
+                migrate_legacy_settings()
+
+        self.assertNotIn(SECRET_MARKER, "\n".join(captured.output))
+
+    def test_save_creates_missing_config_folder(self):
+        """save_sessions creates the per-user folder when it does not exist."""
+        save_sessions([make_session("Alpha")], 0)
+
+        self.assertTrue(self.settings_path.exists())
+
+    def test_save_reports_folder_creation_failure_as_settings_error(self):
+        """A folder that cannot be created becomes a SettingsError, not a bare OSError."""
+        with mock.patch.object(Path, "mkdir", side_effect=PermissionError("denied")):
+            with self.assertLogs(LOG_NAME, level=logging.ERROR):
+                with self.assertRaises(SettingsError):
+                    save_sessions([make_session("Alpha")], 0)
 
 
 if __name__ == "__main__":

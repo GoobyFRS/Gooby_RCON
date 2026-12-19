@@ -15,7 +15,7 @@ from logging.handlers import RotatingFileHandler
 from typing import Callable
 
 from command_worker import CommandWorker
-from paths import ICON_FILE, LOG_FILE
+from paths import ICON_FILE, LOG_FILE, SETTINGS_FILE, USER_FOLDER_MODE
 from rcon import RCONAuthError, RCONClient, RCONConnectionError, RCONError
 from settings import (
     DEFAULT_SESSION_NAME,
@@ -23,6 +23,7 @@ from settings import (
     SessionProfile,
     SettingsError,
     load_sessions,
+    migrate_legacy_settings,
     parse_port,
     save_sessions,
 )
@@ -37,17 +38,42 @@ MAX_MESSAGES_PER_TICK = 100
 
 
 def setup_logging() -> logging.Logger:
-    """Create a rotating logger for the app in a stable directory."""
+    """Create a rotating file logger for the app.
+
+    The log folder is created if needed. If the log file cannot be opened, a
+    NullHandler is added and the app runs without file logging.
+
+    Returns:
+        The application logger.
+    """
     logger = logging.getLogger("gooby_rcon")
     if logger.handlers:
         return logger
 
     logger.setLevel(logging.DEBUG)
+    try:
+        handler = _open_log_handler()
+    except OSError:
+        logger.addHandler(logging.NullHandler())
+        return logger
+    logger.addHandler(handler)
+    return logger
+
+
+def _open_log_handler() -> RotatingFileHandler:
+    """Create the log folder and open the rotating log file.
+
+    Returns:
+        A file handler that writes to LOG_FILE.
+
+    Raises:
+        OSError: If the folder cannot be created or the file cannot be opened.
+    """
+    LOG_FILE.parent.mkdir(mode=USER_FOLDER_MODE, parents=True, exist_ok=True)
     formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
     handler = RotatingFileHandler(LOG_FILE, maxBytes=1_048_576, backupCount=3, encoding="utf-8")
     handler.setFormatter(formatter)
-    logger.addHandler(handler)
-    return logger
+    return handler
 
 log = logging.getLogger("gooby_rcon")
 
@@ -391,8 +417,13 @@ class GoobyRCON(tk.Tk):
     """Main application window."""
     POLL_INTERVAL_MS = 100
 
-    def __init__(self):
-        """Initialize the main UI, state, and background queues."""
+    def __init__(self, migration_notice: str | None = None):
+        """Initialize the main UI, state, and background queues.
+
+        Args:
+            migration_notice: Console line to show when saved settings were just
+                moved to the per-user folder. None when nothing was moved.
+        """
         super().__init__()
         self.title("Gooby_RCON")
         self.geometry("900x600")
@@ -417,6 +448,8 @@ class GoobyRCON(tk.Tk):
 
         self._log_to_console("Gooby RCON started. Go to Options → Options to configure your server.\n", 
                              color=MC_GRAY,)
+        if migration_notice is not None:
+            self._log_to_console(f"{migration_notice}\n", color=MC_GOLD)
         log.info("Application started.")
 
     def _set_window_icon(self) -> None:
@@ -894,9 +927,11 @@ class GoobyRCON(tk.Tk):
 
 # ── Application Entry Point
 def main() -> None:
-    """Configure logging and run the Gooby_RCON window."""
+    """Configure logging, move legacy settings and run the Gooby_RCON window."""
     setup_logging()
-    app = GoobyRCON()
+    migrated = migrate_legacy_settings()
+    notice = f"Settings moved to {SETTINGS_FILE.parent}" if migrated else None
+    app = GoobyRCON(migration_notice=notice)
     app.mainloop()
 
 

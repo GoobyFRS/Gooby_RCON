@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from paths import SETTINGS_FILE
+from paths import LEGACY_SETTINGS_FILE, SETTINGS_FILE, USER_FOLDER_MODE
 
 log = logging.getLogger("gooby_rcon")
 
@@ -141,12 +141,87 @@ def save_sessions(profiles: list[SessionProfile], active_index: int) -> None:
     }
     text = json.dumps(payload, indent=2)
     try:
+        _ensure_settings_folder()
         _write_atomically(SETTINGS_FILE, text)
     except OSError as exc:
         reason = _describe_error(exc)
         log.error("Could not save settings to %s: %s", SETTINGS_FILE, reason)
         raise SettingsError(f"Could not save settings to {SETTINGS_FILE}: {reason}") from exc
     log.debug("Settings saved to %s", SETTINGS_FILE)
+
+
+def migrate_legacy_settings() -> bool:
+    """Move the settings file from the app folder to the per-user folder.
+
+    The old file is read as text, written to SETTINGS_FILE with
+    _write_atomically, and removed only after the write succeeds. Its content
+    is not parsed, so a damaged file is left for load_sessions to handle.
+
+    Returns:
+        True if the settings were moved, even if the old file could not be
+        removed. False if there was nothing to move, both files exist, the two
+        paths are the same file, or the move failed.
+    """
+    if LEGACY_SETTINGS_FILE.resolve() == SETTINGS_FILE.resolve():
+        return False
+    if not LEGACY_SETTINGS_FILE.exists():
+        return False
+    if SETTINGS_FILE.exists():
+        log.warning(
+            "Old settings file %s was left in place because %s already exists. Check both files.",
+            LEGACY_SETTINGS_FILE,
+            SETTINGS_FILE,
+        )
+        return False
+    return _move_legacy_settings()
+
+
+def _move_legacy_settings() -> bool:
+    """Copy the old settings file into the per-user folder, then remove it.
+
+    Returns:
+        True if the copy succeeded, even if the old file could not be removed.
+        False if reading or writing failed, in which case the old file is untouched.
+    """
+    try:
+        text = LEGACY_SETTINGS_FILE.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        log.warning(
+            "Could not read old settings file %s; leaving it in place: %s",
+            LEGACY_SETTINGS_FILE,
+            _describe_error(exc),
+        )
+        return False
+    try:
+        _ensure_settings_folder()
+        _write_atomically(SETTINGS_FILE, text)
+    except OSError as exc:
+        log.error("Could not write settings to %s; old file left in place: %s", SETTINGS_FILE, _describe_error(exc))
+        return False
+    _remove_legacy_file()
+    log.info("Moved settings from %s to %s", LEGACY_SETTINGS_FILE, SETTINGS_FILE)
+    return True
+
+
+def _remove_legacy_file() -> None:
+    """Delete the old settings file, logging a warning if that fails."""
+    try:
+        LEGACY_SETTINGS_FILE.unlink()
+    except OSError as exc:
+        log.warning(
+            "Could not remove old settings file %s. It may contain passwords, so delete it by hand: %s",
+            LEGACY_SETTINGS_FILE,
+            _describe_error(exc),
+        )
+
+
+def _ensure_settings_folder() -> None:
+    """Create the per-user settings folder with owner-only permissions if needed.
+
+    Raises:
+        OSError: If the folder cannot be created.
+    """
+    SETTINGS_FILE.parent.mkdir(mode=USER_FOLDER_MODE, parents=True, exist_ok=True)
 
 
 def _describe_error(exc: BaseException) -> str:
