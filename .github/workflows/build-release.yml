@@ -1,28 +1,23 @@
 name: Build Gooby RCON EXE
 
 on:
-  push:
-    branches:
-      - main
-  pull_request:
-    branches:
-      - nightly
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build-release:
+  build:
     runs-on: windows-latest
-    permissions:
-      contents: write
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
-          python-version: '3.13'
+          python-version: '3.14'
           cache: 'pip'
 
       - name: Install dependencies
@@ -36,13 +31,35 @@ jobs:
         run: |
           python -m PyInstaller --onefile --windowed --name Gooby_RCON --icon assets/icon.ico --add-data "assets/icon.ico;assets" app.py
 
+      - name: Upload Gooby RCON EXE
+        uses: actions/upload-artifact@v7
+        with:
+          name: Gooby_RCON
+          path: dist/Gooby_RCON.exe
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Gooby RCON EXE
+        uses: actions/download-artifact@v8
+        with:
+          name: Gooby_RCON
+          path: dist
+
       - name: Create GitHub Release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: build-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
           name: Gooby RCON build ${{ github.run_number }}
           files: dist/Gooby_RCON.exe
+          fail_on_unmatched_files: true
           draft: false
           prerelease: false
           generate_release_notes: true

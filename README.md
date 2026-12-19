@@ -9,7 +9,8 @@ Download the latest build from [Releases](https://github.com/GoobyFRS/Gooby_RCON
 
 ## Project Setup
 
-Gooby_RCON currently provides a Windows Tkinter GUI.
+Gooby_RCON currently provides a Windows Tkinter GUI. Python 3.14 is the
+development version; CI tests and the Windows build use it too.
 
 ```powershell
 python -m venv venv
@@ -103,5 +104,6 @@ feature branch -> nightly -> main
 
 - Feature branches merge into `nightly` through pull requests.
 - A weekly workflow opens a `nightly` to `main` promotion pull request.
-- Releases are built and published only after changes reach `main`.
+- Releases are published by running the build workflow by hand on `main`. On any
+  other branch it only builds the executable.
 - `main` is the release branch; do not merge feature work directly into it.
