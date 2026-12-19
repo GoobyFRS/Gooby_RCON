@@ -12,7 +12,7 @@ The app uses only the standard library (Tkinter included); `requirements.txt` is
 
 ```shell
 python app.py                  # run the GUI (needs a display)
-python -m py_compile app.py rcon.py settings.py paths.py    # syntax check
+python -m py_compile app.py rcon.py settings.py paths.py command_worker.py    # syntax check
 python -m unittest discover -s tests -v    # run the test suite
 python -m unittest tests.test_rcon.RCONClientTests.test_command_returns_response_text    # one test
 ```
@@ -32,11 +32,11 @@ Tests live in `tests/` and use only `unittest`. They need no display or real ser
 
 ## Architecture
 
-Three layers: `rcon.py` holds `RCONClient` (protocol), `settings.py` holds `load_sessions`/`save_sessions` (persistence), and `app.py` holds the Tkinter UI (`GoobyRCON` plus the `SessionPickerDialog` and `OptionsDialog` windows). `paths.py` holds file locations. `rcon.py`, `settings.py` and `paths.py` must not import `tkinter` or `app`.
+Three layers: `rcon.py` holds `RCONClient` (protocol), `settings.py` holds `load_sessions`/`save_sessions` (persistence), and `app.py` holds the Tkinter UI (`GoobyRCON` plus the `SessionPickerDialog` and `OptionsDialog` windows). `command_worker.py` holds `CommandWorker`, which runs one connection's commands. `paths.py` holds file locations. `rcon.py`, `settings.py`, `command_worker.py` and `paths.py` must not import `tkinter` or `app`.
 
 ### Threading
 
-Only the main thread may touch Tkinter. Connecting and each command run in short-lived daemon threads, which put `UiMessage` objects on `GoobyRCON._ui_queue`. The main thread drains it every 100 ms and dispatches in `_handle_message`. `UiMessage.kind` is `connected`, `response`, `error` or `disconnected`; new background work should add a kind there. Command results set `client`, and `_handle_message` ignores a message whose client is no longer the active one. `RCONClient._lock` serializes commands that overlap.
+Only the main thread may touch Tkinter. Connecting runs in a short-lived daemon thread. Each connection has one `CommandWorker` thread that runs its commands one at a time in submission order, and its results reach `GoobyRCON._ui_queue` as `UiMessage` objects. The main thread drains that queue every 100 ms and dispatches in `_handle_message`. `UiMessage.kind` is `connected`, `connect_failed`, `response`, `error` or `disconnected`; new background work should add a kind there. Command results set `client`, and `_handle_message` ignores a message whose client is no longer the active one. `CommandWorker` stops itself after a lost connection, and `GoobyRCON._disconnect` stops it before closing the client. `RCONClient._lock` still serializes commands that overlap.
 
 ### RCON protocol
 
@@ -54,7 +54,7 @@ Minecraft Java Edition is the primary target, but Source Engine compatibility mu
 - The settings file holds passwords in plaintext and is gitignored. Do not read out, modify or commit a developer's copy.
 - Importing `rcon`, `settings` or `paths` creates no files. The log file is created only when `app.main()` calls `setup_logging()`.
 - The format is `{"sessions": [...], "active_session": n}`, up to `MAX_SESSIONS` (5). `normalize_settings` also accepts the older single-profile format and its `username` key, and drops keys missing from `DEFAULT_SETTINGS`, so new profile fields must be added there.
-- Sessions cannot be switched while connected.
+- Sessions cannot be switched while connected or connecting.
 
 ## Minecraft context
 

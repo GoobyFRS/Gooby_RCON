@@ -9,9 +9,11 @@ import threading
 import webbrowser
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from logging.handlers import RotatingFileHandler
 from typing import Callable
 
+from command_worker import CommandWorker
 from paths import ICON_FILE, LOG_FILE
 from rcon import RCONAuthError, RCONClient, RCONConnectionError, RCONError
 from settings import MAX_SESSIONS, load_sessions, normalize_settings, save_sessions
@@ -53,12 +55,46 @@ FONT_UI      = ("Segoe UI", 10) if sys.platform == "win32" else ("DejaVu Sans", 
 FONT_BOLD    = ("Segoe UI", 10, "bold") if sys.platform == "win32" else ("DejaVu Sans", 10, "bold")
 
 
+class ConnectionState(Enum):
+    """The connection lifecycle shown in the status bar."""
+
+    DISCONNECTED = "disconnected"
+    CONNECTING = "connecting"
+    CONNECTED = "connected"
+
+
+@dataclass(frozen=True)
+class ConnectionStyle:
+    """Widget text and colors for one connection state."""
+
+    status_text: str
+    status_color: str
+    button_text: str
+    button_state: str
+    button_bg: str
+    button_fg: str
+    button_active_bg: str
+
+
+STATE_STYLES: dict[ConnectionState, ConnectionStyle] = {
+    ConnectionState.DISCONNECTED: ConnectionStyle(
+        "● Disconnected", MC_RED, "Connect", "normal", MC_GREEN, "#000000", "#33cc33"
+    ),
+    ConnectionState.CONNECTING: ConnectionStyle(
+        "● Connecting…", MC_YELLOW, "Connecting…", "disabled", MC_BORDER, MC_GRAY, MC_BORDER
+    ),
+    ConnectionState.CONNECTED: ConnectionStyle(
+        "● Connected", MC_GREEN, "Disconnect", "normal", MC_RED, MC_TEXT, "#cc3333"
+    ),
+}
+
+
 @dataclass(frozen=True)
 class UiMessage:
     """A message from a background thread to the Tkinter main thread.
 
     Attributes:
-        kind: One of connected, response, error or disconnected.
+        kind: One of connected, connect_failed, response, error or disconnected.
         payload: The new client for connected, otherwise display text.
         client: The client that produced a command result. None for connect
             results and for errors raised before any client exists.
@@ -341,13 +377,15 @@ class GoobyRCON(tk.Tk):
         self._sessions, self._active_session_index = load_sessions()
         self._settings = self._sessions[self._active_session_index]
         self._rcon: RCONClient | None = None
-        self._connected = False
+        self._command_worker: CommandWorker | None = None
+        self._state = ConnectionState.DISCONNECTED
         self._ui_queue: queue.Queue[UiMessage] = queue.Queue()
         self._history: list[str] = []
         self._hist_idx = -1
 
         self._build_menu()
         self._build_ui()
+        self._set_state(ConnectionState.DISCONNECTED)
         self._schedule_queue_drain()
 
         self._log_to_console("Gooby RCON started. Go to Options → Options to configure your server.\n", 
@@ -484,7 +522,7 @@ class GoobyRCON(tk.Tk):
         self._cmd_entry.bind("<Down>", self._history_down)
         self._cmd_entry.bind("<Tab>", lambda event: "break")
 
-        send_btn = tk.Button(
+        self._send_btn = tk.Button(
             input_frame,
             text="Send",
             command=self._on_send,
@@ -496,7 +534,7 @@ class GoobyRCON(tk.Tk):
             padx=16,
             pady=4,
             cursor="hand2",)
-        send_btn.pack(side="right", padx=(0, 10))
+        self._send_btn.pack(side="right", padx=(0, 10))
 
         self._cmd_entry.focus_set()
 
@@ -513,10 +551,10 @@ class GoobyRCON(tk.Tk):
 
     def _select_session(self, session_index: int) -> bool:
         """Activate a saved session and return whether the picker may close."""
-        if self._connected:
+        if self._state is not ConnectionState.DISCONNECTED:
             messagebox.showerror(
-                "Connected",
-                "Disconnect before changing sessions.",
+                "Connection Active",
+                "Disconnect or wait for the connection attempt to finish before changing sessions.",
                 parent=self,
             )
             return False
@@ -552,9 +590,9 @@ class GoobyRCON(tk.Tk):
     # ── Connection Management
     def _toggle_connection(self):
         """Connect or disconnect based on the current connection state."""
-        if self._connected:
+        if self._state is ConnectionState.CONNECTED:
             self._disconnect()
-        else:
+        elif self._state is ConnectionState.DISCONNECTED:
             self._connect()
 
     def _connect(self):
@@ -573,8 +611,7 @@ class GoobyRCON(tk.Tk):
             return
 
         self._log_to_console(f"Connecting to {host}:{port}…\n", color=MC_YELLOW)
-        self._conn_btn.config(state="disabled", text="Connecting…")
-        self._cmd_entry.config(state="disabled")
+        self._set_state(ConnectionState.CONNECTING)
 
         def _worker():
             try:
@@ -582,87 +619,105 @@ class GoobyRCON(tk.Tk):
                 client.connect()
                 self._ui_queue.put(UiMessage("connected", client))
             except (RCONAuthError, RCONConnectionError, RCONError) as exc:
-                self._ui_queue.put(UiMessage("error", str(exc)))
+                self._ui_queue.put(UiMessage("connect_failed", str(exc)))
             except Exception as exc:
                 log.exception("Unexpected error during connect")
-                self._ui_queue.put(UiMessage("error", f"Unexpected error: {exc}"))
+                self._ui_queue.put(UiMessage("connect_failed", f"Unexpected error: {exc}"))
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def _disconnect(self):
-        """Close the active RCON session and reset the UI status."""
+        """Stop the command worker, close the active RCON session and reset the UI status."""
+        if self._command_worker is not None:
+            self._command_worker.stop()
+            self._command_worker = None
         if self._rcon:
             try:
                 self._rcon.close()
             except Exception:
                 pass
             self._rcon = None
-        self._connected = False
-        self._update_status(False)
+        self._set_state(ConnectionState.DISCONNECTED)
         self._log_to_console("Disconnected.\n", color=MC_YELLOW)
 
     def _on_connected(self, client: RCONClient):
-        """Update the app state after a successful RCON connection."""
-        self._rcon      = client
-        self._connected = True
-        self._update_status(True)
-        host = self._settings["host"]
-        port = self._settings["port"]
-        self._host_label.config(text=f"{host}:{port}")
+        """Update the app state after a successful RCON connection.
+
+        Args:
+            client: The authenticated client. Its host and port are shown.
+        """
+        self._rcon = client
+        self._start_command_worker(client)
+        self._set_state(ConnectionState.CONNECTED)
+        self._host_label.config(text=f"{client.host}:{client.port}")
         self._log_to_console(
-            f"Connected to {host}:{port}\n", color=MC_GREEN
+            f"Connected to {client.host}:{client.port}\n", color=MC_GREEN
         )
-        self._cmd_entry.config(state="normal")
         self._cmd_entry.focus_set()
 
-    def _update_status(self, connected: bool):
-        """Refresh the connection indicators and button state."""
-        if connected:
-            self._status_label.config(text="● Connected",    fg=MC_GREEN)
-            self._conn_btn.config(state="normal", text="Disconnect",
-                                  bg=MC_RED, fg=MC_TEXT,
-                                  activebackground="#cc3333")
-        else:
-            self._status_label.config(text="● Disconnected", fg=MC_RED)
-            self._conn_btn.config(state="normal", text="Connect",
-                                  bg=MC_GREEN, fg="#000000",
-                                  activebackground="#33cc33")
+    def _start_command_worker(self, client: RCONClient) -> None:
+        """Start the command worker for one connection.
+
+        Each result is tagged with the client it came from, so a result from an
+        earlier connection is ignored once that connection is no longer active.
+
+        Args:
+            client: The connected client the worker runs commands on.
+        """
+        def on_result(kind: str, payload: str) -> None:
+            self._ui_queue.put(UiMessage(kind, payload, client))
+
+        self._command_worker = CommandWorker(client, on_result)
+        self._command_worker.start()
+
+    def _set_state(self, state: ConnectionState) -> None:
+        """Set the connection state and refresh every control that shows it.
+
+        This is the only place that changes the status label, connect button,
+        command entry, send button, and the host label when disconnected.
+
+        Args:
+            state: The new connection state.
+        """
+        self._state = state
+        style = STATE_STYLES[state]
+        self._status_label.config(text=style.status_text, fg=style.status_color)
+        self._conn_btn.config(
+            state=style.button_state,
+            text=style.button_text,
+            bg=style.button_bg,
+            fg=style.button_fg,
+            activebackground=style.button_active_bg,
+        )
+        entry_state = "normal" if state is ConnectionState.CONNECTED else "disabled"
+        self._cmd_entry.config(state=entry_state)
+        self._send_btn.config(state=entry_state)
+        if state is ConnectionState.DISCONNECTED:
             self._host_label.config(text="")
-            self._cmd_entry.config(state="disabled")
 
     # ── User Command Sending
     def _on_send(self, event=None):
-        """Send the current command to the active server and log the result."""
-        if not self._connected:
+        """Submit the current command to the command worker and echo it once accepted.
+
+        The entry keeps its text if the worker refuses the command.
+        """
+        if self._state is not ConnectionState.CONNECTED or self._command_worker is None:
             return "break"
         cmd = self._cmd_var.get().strip()
         if not cmd:
             return "break"
+        if not self._command_worker.submit(cmd):
+            self._log_to_console(
+                "Too many pending commands. Wait for the server to respond.\n",
+                color=MC_YELLOW,
+            )
+            return "break"
 
         self._log_to_console(f"> {cmd}\n", color=MC_AQUA)
-
         if not self._history or self._history[-1] != cmd:
             self._history.append(cmd)
         self._hist_idx = -1
         self._cmd_var.set("")
-
-        client = self._rcon
-        if client is None:
-            self._ui_queue.put(UiMessage("error", "Not connected."))
-            return "break"
-
-        def _worker(command: str, active_client: RCONClient) -> None:
-            try:
-                response = active_client.command(command)
-                self._ui_queue.put(UiMessage("response", response or "(no response)", active_client))
-            except RCONConnectionError as exc:
-                log.error(f"Connection lost while sending command: {exc}")
-                self._ui_queue.put(UiMessage("disconnected", str(exc), active_client))
-            except Exception as exc:
-                log.exception("Error sending command")
-                self._ui_queue.put(UiMessage("error", str(exc), active_client))
-
-        threading.Thread(target=_worker, args=(cmd, client), daemon=True).start()
         return "break"
 
     # ── Command History
@@ -752,17 +807,14 @@ class GoobyRCON(tk.Tk):
         elif message.kind == "response":
             self._log_to_console(message.payload + "\n", color=MC_TEXT)
 
+        elif message.kind == "connect_failed":
+            self._log_to_console(f"ERROR: {message.payload}\n", color=MC_RED)
+            log.error(f"UI error message: {message.payload}")
+            self._set_state(ConnectionState.DISCONNECTED)
+
         elif message.kind == "error":
             self._log_to_console(f"ERROR: {message.payload}\n", color=MC_RED)
             log.error(f"UI error message: {message.payload}")
-            # reset connection state on errors that imply disconnection
-            if self._rcon and not self._rcon.connected:
-                self._disconnect()
-            else:
-                # non-fatal: re-enable UI
-                self._conn_btn.config(state="normal")
-                if self._connected:
-                    self._cmd_entry.config(state="normal")
 
         elif message.kind == "disconnected":
             self._log_to_console(f"Lost connection: {message.payload}\n", color=MC_RED)
