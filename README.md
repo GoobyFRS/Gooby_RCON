@@ -61,7 +61,7 @@ up to five saved connection profiles.
 - Settings from version 0.9.5, which were saved beside the app, move to the
   per-user folder the first time this version starts. The console says so, and
   the profiles appear as they were. If both the old and new files exist, both
-  are left alone and a warning is logged.
+  are left alone and the console says the old one is not used.
 
 Settings and logs are stored in these per-user locations:
 

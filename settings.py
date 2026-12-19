@@ -377,7 +377,7 @@ def _read_settings_object() -> dict[str, Any] | None:
         return None
     try:
         data = json.loads(text)
-    except (json.JSONDecodeError, RecursionError):
+    except (ValueError, RecursionError):
         _quarantine_corrupt_file("it is not valid JSON")
         return None
     if not isinstance(data, dict):

@@ -15,7 +15,7 @@ from logging.handlers import RotatingFileHandler
 from typing import Callable
 
 from command_worker import CommandWorker
-from paths import ICON_FILE, LOG_FILE, SETTINGS_FILE, USER_FOLDER_MODE
+from paths import ICON_FILE, LEGACY_SETTINGS_FILE, LOG_FILE, SETTINGS_FILE, USER_FOLDER_MODE
 from rcon import RCONAuthError, RCONClient, RCONConnectionError, RCONError
 from settings import (
     DEFAULT_SESSION_NAME,
@@ -421,8 +421,8 @@ class GoobyRCON(tk.Tk):
         """Initialize the main UI, state, and background queues.
 
         Args:
-            migration_notice: Console line to show when saved settings were just
-                moved to the per-user folder. None when nothing was moved.
+            migration_notice: Console line about moving the old settings file.
+                None when there is nothing to report.
         """
         super().__init__()
         self.title("Gooby_RCON")
@@ -926,12 +926,24 @@ class GoobyRCON(tk.Tk):
         self.destroy()
 
 # ── Application Entry Point
+def _migration_notice() -> str | None:
+    """Move legacy settings and describe the result for the console.
+
+    Returns:
+        A line saying the settings moved, or that an old file was left behind.
+        None if there was no old file.
+    """
+    if migrate_legacy_settings():
+        return f"Settings moved to {SETTINGS_FILE.parent}"
+    if LEGACY_SETTINGS_FILE.exists() and LEGACY_SETTINGS_FILE != SETTINGS_FILE:
+        return f"Old settings file not used: {LEGACY_SETTINGS_FILE}. It may contain passwords. See {LOG_FILE} for details."
+    return None
+
+
 def main() -> None:
     """Configure logging, move legacy settings and run the Gooby_RCON window."""
     setup_logging()
-    migrated = migrate_legacy_settings()
-    notice = f"Settings moved to {SETTINGS_FILE.parent}" if migrated else None
-    app = GoobyRCON(migration_notice=notice)
+    app = GoobyRCON(migration_notice=_migration_notice())
     app.mainloop()
 
 

@@ -302,6 +302,16 @@ class LoadSessionsTests(SettingsTestCase):
         self.assertFalse(self.settings_path.exists())
         self.assertEqual((self.temp_folder / CORRUPT_FILE_NAME).read_bytes(), damaged_content)
 
+    def test_number_too_long_to_parse_is_treated_as_damaged(self):
+        """A number beyond Python's digit limit does not crash loading."""
+        self.settings_path.write_text('{"port": ' + "9" * 5000 + "}", encoding="utf-8")
+
+        with self.assertLogs("gooby_rcon", level="WARNING"):
+            sessions, active_index = load_sessions()
+
+        self.assertEqual((sessions, active_index), ([SessionProfile()], 0))
+        self.assertFalse(self.settings_path.exists())
+
     def test_non_object_json_is_renamed_to_corrupt(self):
         """A JSON value that is not an object is treated as damaged."""
         self._write_settings_file([1, 2, 3])
