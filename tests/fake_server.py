@@ -125,13 +125,21 @@ class FakeRconServer:
             exc_type: Exception type raised in the with block, if any.
             exc: Exception raised in the with block, if any.
             traceback: Traceback of the exception raised in the with block, if any.
+
+        Raises:
+            Exception: The handler's own error, if the with block succeeded.
+            RuntimeError: If the handler is still running after the timeout.
         """
         self._closing.set()
         self._wake_accept()
         self._listener.close()
         self._thread.join(self._timeout)
-        if exc_type is None and self._handler_error is not None:
+        if exc_type is not None:
+            return
+        if self._handler_error is not None:
             raise self._handler_error
+        if self._thread.is_alive():
+            raise RuntimeError("Fake server handler did not finish in time.")
 
     def _wake_accept(self) -> None:
         """Connect once to unblock a pending accept so shutdown is prompt."""
