@@ -10,9 +10,7 @@ from unittest import mock
 
 import settings
 from settings import (
-    DEFAULT_HOST,
     DEFAULT_PORT,
-    DEFAULT_SESSION_NAME,
     MAX_SESSIONS,
     SessionProfile,
     SettingsError,

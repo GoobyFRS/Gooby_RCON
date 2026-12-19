@@ -497,7 +497,7 @@ class GoobyRCON(tk.Tk):
             try:
                 self._rcon.close()
             except Exception:
-                pass
+                log.exception("Error while closing the RCON connection")
             self._rcon = None
         self._set_state(ConnectionState.DISCONNECTED)
         self._log_to_console("Disconnected.\n", color=MC_YELLOW)
