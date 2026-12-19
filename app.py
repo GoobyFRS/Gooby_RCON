@@ -459,6 +459,7 @@ class GoobyRCON(tk.Tk):
 
         self._sessions, self._active_session_index = load_sessions()
         self._settings: SessionProfile = self._sessions[self._active_session_index]
+        self._password_was_prompted = False
         self._rcon: RCONClient | None = None
         self._command_worker: CommandWorker | None = None
         self._state = ConnectionState.DISCONNECTED
@@ -646,6 +647,7 @@ class GoobyRCON(tk.Tk):
 
         self._active_session_index = session_index
         self._settings = self._sessions[session_index]
+        self._password_was_prompted = False
         self._save_profiles()
         self._log_to_console(
             f"Selected session: {self._settings.session_name}\n",
@@ -686,6 +688,7 @@ class GoobyRCON(tk.Tk):
             picker.update_session(session_index, new_profile)
             if session_index == self._active_session_index:
                 self._settings = new_profile
+                self._password_was_prompted = False
             if self._save_profiles():
                 self._log_to_console("Session saved.\n", color=MC_GOLD)
 
@@ -735,27 +738,30 @@ class GoobyRCON(tk.Tk):
     def _password_for_attempt(self) -> str | None:
         """Return the password for this attempt, asking the user if none is in memory.
 
-        The entered password is kept for the active profile until the app closes,
-        and written to disk only if the profile saves passwords. Call from the
-        UI thread only.
+        The entered password is kept for the active profile until the app closes.
+        It is written to disk after a successful login, and only if the profile
+        saves passwords. Call from the UI thread only.
 
         Returns:
-            The password, or None if the user cancelled or entered nothing.
+            The password, or None if the user cancelled, entered nothing, or
+            changed the active profile while the prompt was open.
         """
-        if self._settings.password:
-            return self._settings.password
+        profile = self._settings
+        if profile.password:
+            return profile.password
         entered = simpledialog.askstring(
             "RCON Password",
-            f"Password for {self._settings.session_name}:",
+            f"Password for {profile.session_name}:",
             show="*",
             parent=self,
         )
-        if entered is None:
+        if entered is None or self._settings is not profile:
             return None
         if not entered:
             self._log_to_console("No password entered. Connection not started.\n", color=MC_YELLOW)
             return None
         self._remember_password(entered)
+        self._password_was_prompted = True
         return entered
 
     def _remember_password(self, password: str) -> None:
@@ -768,10 +774,17 @@ class GoobyRCON(tk.Tk):
         self._settings = self._sessions[self._active_session_index]
 
     def _forget_unsaved_password(self) -> None:
-        """Clear the active profile's in-memory password if passwords are not saved."""
-        if self._settings.save_password:
+        """Clear the active profile's password if it has not been written to disk."""
+        if self._settings.save_password and not self._password_was_prompted:
             return
         self._remember_password("")
+        self._password_was_prompted = False
+
+    def _save_prompted_password(self) -> None:
+        """Write a prompted password to disk if the active profile saves passwords."""
+        if self._password_was_prompted and self._settings.save_password:
+            self._save_profiles()
+        self._password_was_prompted = False
 
     def _disconnect(self):
         """Stop the command worker, close the active RCON session and reset the UI status."""
@@ -801,6 +814,7 @@ class GoobyRCON(tk.Tk):
             f"Connected to {client.host}:{client.port}\n", color=MC_GREEN
         )
         self._cmd_entry.focus_set()
+        self._save_prompted_password()
 
     def _start_command_worker(self, client: RCONClient) -> None:
         """Start the command worker for one connection.
