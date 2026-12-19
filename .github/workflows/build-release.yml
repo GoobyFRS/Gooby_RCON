@@ -1,12 +1,6 @@
 name: Build Gooby RCON EXE
 
 on:
-  push:
-    branches:
-      - main
-  pull_request:
-    branches:
-      - nightly
   workflow_dispatch:
 
 permissions:
@@ -46,7 +40,7 @@ jobs:
 
   release:
     needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -104,5 +104,6 @@ feature branch -> nightly -> main
 
 - Feature branches merge into `nightly` through pull requests.
 - A weekly workflow opens a `nightly` to `main` promotion pull request.
-- Releases are built and published only after changes reach `main`.
+- Releases are published by running the build workflow by hand on `main`. On any
+  other branch it only builds the executable.
 - `main` is the release branch; do not merge feature work directly into it.
