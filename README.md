@@ -33,6 +33,21 @@ If PyInstaller fails with `WinError 5` or `Access is denied`, close any running 
 
 ![Demo](assets/gooby_rcon.webp)
 
+## Running Tests
+
+The test suite uses the standard library `unittest` and needs no display, network
+access or real RCON server. Run it from the repository root:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+Run a single test by its dotted path:
+
+```powershell
+python -m unittest tests.test_rcon.RCONClientTests.test_command_returns_response_text
+```
+
 ## Sessions
 
 Open **Options > Options...** to open the session picker. Gooby_RCON supports
