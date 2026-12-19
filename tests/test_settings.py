@@ -40,7 +40,13 @@ def make_session(session_name: str, host: str = "127.0.0.1") -> SessionProfile:
     Returns:
         A SessionProfile with every field set.
     """
-    return SessionProfile(session_name=session_name, host=host, port=25575, password=TEST_PASSWORD)
+    return SessionProfile(
+        session_name=session_name,
+        host=host,
+        port=25575,
+        password=TEST_PASSWORD,
+        save_password=True,
+    )
 
 
 def make_raw_session(session_name: str, host: str = "127.0.0.1") -> dict[str, str]:
@@ -148,6 +154,54 @@ class SessionProfileTests(SettingsTestCase):
         self.assertIn("password", output)
         self.assertNotIn(SECRET_MARKER, output)
 
+    def test_missing_save_password_is_true_when_password_stored(self):
+        """A 0.9.5 profile with a stored password keeps saving it."""
+        profile = SessionProfile.from_dict({"host": "10.0.0.4", "password": TEST_PASSWORD})
+
+        self.assertTrue(profile.save_password)
+        self.assertEqual(profile.password, TEST_PASSWORD)
+
+    def test_missing_save_password_is_false_without_password(self):
+        """A profile with no stored password defaults to not saving one."""
+        profile = SessionProfile.from_dict({"host": "10.0.0.4"})
+
+        self.assertFalse(profile.save_password)
+
+    def test_new_profile_does_not_save_password_by_default(self):
+        """A profile made in code does not save its password unless asked to."""
+        self.assertFalse(SessionProfile().save_password)
+
+    def test_invalid_save_password_uses_default_without_logging_value(self):
+        """A non-bool save_password falls back to False and the warning names only the field."""
+        with self.assertLogs(LOG_NAME, level=logging.WARNING) as captured:
+            profile = SessionProfile.from_dict({"password": SECRET_MARKER, "save_password": "yes"})
+
+        output = "\n".join(captured.output)
+        self.assertFalse(profile.save_password)
+        self.assertIn("save_password", output)
+        self.assertNotIn(SECRET_MARKER, output)
+
+    def test_to_dict_writes_empty_password_when_not_saving(self):
+        """With saving off, to_dict writes an empty password but keeps it in memory."""
+        profile = SessionProfile(password=SECRET_MARKER, save_password=False)
+
+        written = profile.to_dict()
+
+        self.assertEqual(written["password"], "")
+        self.assertFalse(written["save_password"])
+        self.assertEqual(profile.password, SECRET_MARKER)
+
+    def test_with_password_returns_copy_with_new_password(self):
+        """with_password changes only the password and leaves the original unchanged."""
+        original = make_session("Alpha")
+
+        changed = original.with_password(SECRET_MARKER)
+
+        self.assertEqual(changed.password, SECRET_MARKER)
+        self.assertEqual(changed.session_name, original.session_name)
+        self.assertEqual(changed.save_password, original.save_password)
+        self.assertEqual(original.password, TEST_PASSWORD)
+
     def test_password_whitespace_is_kept(self):
         """A password with surrounding spaces is loaded exactly as stored."""
         profile = SessionProfile.from_dict({"password": PADDED_PASSWORD})
@@ -200,7 +254,15 @@ class LoadSessionsTests(SettingsTestCase):
 
         self.assertEqual(
             sessions,
-            [SessionProfile(session_name="Steve", host="10.0.0.5", port=25576, password=TEST_PASSWORD)],
+            [
+                SessionProfile(
+                    session_name="Steve",
+                    host="10.0.0.5",
+                    port=25576,
+                    password=TEST_PASSWORD,
+                    save_password=True,
+                )
+            ],
         )
         self.assertEqual(active_index, 0)
 
@@ -404,7 +466,13 @@ class SaveSessionsTests(SettingsTestCase):
             written,
             {
                 "sessions": [
-                    {"host": "127.0.0.1", "port": "25575", "session_name": "Alpha", "password": TEST_PASSWORD}
+                    {
+                        "host": "127.0.0.1",
+                        "port": "25575",
+                        "session_name": "Alpha",
+                        "password": TEST_PASSWORD,
+                        "save_password": True,
+                    }
                 ],
                 "active_session": 0,
             },
@@ -419,9 +487,49 @@ class SaveSessionsTests(SettingsTestCase):
         self.assertEqual(len(written["sessions"]), MAX_SESSIONS)
         self.assertEqual(written["sessions"][0]["session_name"], "Session 0")
 
+    def test_password_is_not_on_disk_when_saving_is_off(self):
+        """With saving off, the password is missing from the file but kept in memory."""
+        profile = SessionProfile(host="10.0.0.6", password=SECRET_MARKER, save_password=False)
+
+        save_sessions([profile], 0)
+        file_text = self.settings_path.read_text(encoding="utf-8")
+        loaded_sessions, _ = load_sessions()
+
+        self.assertNotIn(SECRET_MARKER, file_text)
+        self.assertEqual(loaded_sessions[0].password, "")
+        self.assertEqual(profile.password, SECRET_MARKER)
+
+    def test_password_round_trips_when_saving_is_on(self):
+        """With saving on, the password and the saving flag load back unchanged."""
+        profile = SessionProfile(host="10.0.0.7", password=SECRET_MARKER, save_password=True)
+
+        save_sessions([profile], 0)
+        loaded_sessions, _ = load_sessions()
+
+        self.assertEqual(loaded_sessions, [profile])
+        self.assertTrue(loaded_sessions[0].save_password)
+
+    def test_turning_saving_off_removes_stored_password_at_next_save(self):
+        """A password saved earlier is removed from the file once saving is turned off."""
+        save_sessions([make_session("Alpha")], 0)
+        turned_off = SessionProfile(
+            session_name="Alpha",
+            host="127.0.0.1",
+            port=25575,
+            password=TEST_PASSWORD,
+            save_password=False,
+        )
+
+        save_sessions([turned_off], 0)
+        file_text = self.settings_path.read_text(encoding="utf-8")
+
+        self.assertNotIn(TEST_PASSWORD, file_text)
+        loaded_sessions, _ = load_sessions()
+        self.assertFalse(loaded_sessions[0].save_password)
+
     def test_password_whitespace_round_trips(self):
         """A password with surrounding spaces is stored and loaded unchanged."""
-        save_sessions([SessionProfile(password=PADDED_PASSWORD)], 0)
+        save_sessions([SessionProfile(password=PADDED_PASSWORD, save_password=True)], 0)
 
         loaded_sessions, _ = load_sessions()
 
@@ -525,6 +633,17 @@ class MigrationTests(unittest.TestCase):
         self.assertTrue(moved)
         self.assertEqual(self.settings_path.read_bytes(), legacy_bytes)
         self.assertFalse(self.legacy_path.exists())
+
+    def test_legacy_password_stays_saved_after_the_move(self):
+        """A password from the old file is still stored, with saving on, after the move."""
+        self._write_legacy(self._legacy_profile_bytes())
+
+        migrate_legacy_settings()
+        sessions, _ = load_sessions()
+
+        self.assertTrue(sessions[0].save_password)
+        self.assertEqual(sessions[0].password, TEST_PASSWORD)
+        self.assertIn(TEST_PASSWORD, self.settings_path.read_text(encoding="utf-8"))
 
     def test_profiles_survive_the_move(self):
         """Profiles from the old file load from the new location after the move."""

@@ -71,8 +71,15 @@ Settings and logs are stored in these per-user locations:
 | macOS | `~/Library/Application Support/Gooby_RCON/gooby_rcon_settings.json` | `~/Library/Logs/Gooby_RCON/gooby_rcon.log` |
 | Linux | `$XDG_CONFIG_HOME/Gooby_RCON/gooby_rcon_settings.json` (default `~/.config`) | `$XDG_STATE_HOME/Gooby_RCON/gooby_rcon.log` (default `~/.local/state`) |
 
-Passwords are stored in the settings file without encryption. Do not commit,
-share, or log that file.
+Each profile has a **Save password** checkbox in its editor. It is off for new
+profiles. When it is off, the password is not written to the settings file. Gooby_RCON
+asks for it the first time you connect to that session in each run. The password
+is then kept in memory until the app closes. A rejected login clears it, so you
+are asked again. Turn the checkbox on to store the password instead.
+
+Saved passwords are stored in the settings file without encryption. Do not
+commit, share, or log that file. Turning the checkbox off and saving removes the
+stored password from the file.
 
 ## Headless Linux Use
 
