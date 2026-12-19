@@ -42,8 +42,8 @@ Only the main thread may touch Tkinter. Connecting and each command run in short
 
 Minecraft Java Edition is the primary target, but Source Engine compatibility must be preserved. Things to know before changing `RCONClient`:
 
-- `_recv` has no explicit end-of-response marker: it keeps reading while packets are 4096 bytes or longer, and treats a shorter one as the last.
-- Response IDs are checked only for auth failure (`-1`), not matched to the request, so an unread or late packet shifts every later response.
+- Command replies end with an end marker: after the first packet whose ID matches the command, `command` sends one empty type 0 packet with a new ID, and the reply ends when a packet with that ID arrives. Minecraft answers it with `Unknown request 0`; Source echoes it, sometimes twice. Packets with other IDs, including `-1`, are skipped. Do not send the marker with the command: vanilla Minecraft expects one packet per read.
+- `MAX_PACKET_LENGTH`, `MAX_RESPONSE_BYTES`, `MAX_RESPONSE_PACKETS` and `MAX_COMMAND_BYTES` bound the reads and the command size. A command over `MAX_COMMAND_BYTES` raises `RCONError` before anything is sent.
 - `connect` reads up to `MAX_AUTH_PACKETS` (4) packets after the auth request and skips any whose type is not 2. Source servers send an empty type 0 packet before the auth result, which this handles.
 - A socket timeout during a command surfaces as `error`, not `disconnected`, and leaves the socket open.
 

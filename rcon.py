@@ -25,6 +25,11 @@ class RCONClient:
     PACKET_RESPONSE = 0
     AUTH_FAIL_ID = -1
     MAX_AUTH_PACKETS = 4
+    MIN_PACKET_LENGTH = 10
+    MAX_PACKET_LENGTH = 65_536
+    MAX_RESPONSE_BYTES = 1_048_576
+    MAX_RESPONSE_PACKETS = 1024
+    MAX_COMMAND_BYTES = 1446
 
     def __init__(self, host: str, port: int, password: str, timeout: float = 10.0):
         self.host = host
@@ -77,13 +82,20 @@ class RCONClient:
         return self._sock is not None
 
     def command(self, cmd: str) -> str:
-        """Send a command and return the server response string."""
+        """Send a command and return the server response string.
+
+        Raises:
+            RCONError: If the command is longer than MAX_COMMAND_BYTES. Nothing is sent.
+            RCONConnectionError: If the connection fails or the reply breaks a protocol limit.
+        """
+        command_size = len(cmd.encode("utf-8"))
+        if command_size > self.MAX_COMMAND_BYTES:
+            raise RCONError(f"Command is {command_size} bytes; the limit is {self.MAX_COMMAND_BYTES}.")
         if not self.connected:
             raise RCONConnectionError("Not connected.")
         with self._lock:
-            self._send_packet(self.PACKET_COMMAND, cmd)
-            _, _, payload = self._recv()
-            return payload
+            request_id = self._send_packet(self.PACKET_COMMAND, cmd)
+            return self._read_response(request_id)
 
     def _authenticate(self) -> None:
         """Send the password and read replies until the login result arrives.
@@ -95,7 +107,7 @@ class RCONClient:
         """
         request_id = self._send_packet(self.PACKET_AUTH, self.password)
         for _ in range(self.MAX_AUTH_PACKETS):
-            resp_id, resp_type, _ = self._recv()
+            resp_id, resp_type, _ = self._read_packet()
             if resp_type != self.PACKET_AUTH_RESP:
                 continue
             if resp_id == self.AUTH_FAIL_ID:
@@ -129,30 +141,56 @@ class RCONClient:
         self._sock.sendall(struct.pack("<i", len(data)) + data)
         return req_id
 
-    def _recv(self):
-        """Read one Source RCON packet or a fragmented multi-packet response."""
-        packets: list[tuple[int, int, str]] = []
+    def _read_response(self, request_id: int) -> str:
+        """Read the packets of one command reply, up to the end marker.
 
-        while True:
-            raw_len = self._recv_exact(4)
-            length = struct.unpack("<i", raw_len)[0]
-            if length < 10:
-                raise RCONConnectionError(f"Invalid RCON packet length: {length}")
+        Packets with an unrelated ID are ignored. After the first packet with
+        the request ID, one empty type 0 end marker is sent. The reply ends when
+        a packet with the marker's ID arrives; its contents are discarded.
 
-            body = self._recv_exact(length)
-            resp_id, resp_type = struct.unpack("<ii", body[:8])
-            payload = body[8:-2].decode("utf-8", errors="replace")
-            packets.append((resp_id, resp_type, payload))
+        Args:
+            request_id: ID of the command packet that was sent.
 
-            if length < 4096:
-                break
+        Returns:
+            The reply text, decoded once from the joined payload bytes.
 
-        if len(packets) == 1:
-            return packets[0]
+        Raises:
+            RCONConnectionError: If a limit is exceeded or no end marker arrives
+                within MAX_RESPONSE_PACKETS packets.
+        """
+        marker_id: int | None = None
+        chunks: list[bytes] = []
+        total_bytes = 0
+        for _ in range(self.MAX_RESPONSE_PACKETS):
+            resp_id, _, payload = self._read_packet()
+            if marker_id is not None and resp_id == marker_id:
+                return b"".join(chunks).decode("utf-8", errors="replace")
+            if resp_id != request_id:
+                continue
+            if marker_id is None:
+                marker_id = self._send_packet(self.PACKET_RESPONSE, "")
+            total_bytes += len(payload)
+            if total_bytes > self.MAX_RESPONSE_BYTES:
+                raise RCONConnectionError(f"Server reply exceeds {self.MAX_RESPONSE_BYTES} bytes.")
+            chunks.append(payload)
+        raise RCONConnectionError(f"No end marker within {self.MAX_RESPONSE_PACKETS} reply packets.")
 
-        resp_id, resp_type, _ = packets[0]
-        combined_payload = "".join(packet_payload for _, _, packet_payload in packets)
-        return resp_id, resp_type, combined_payload
+    def _read_packet(self) -> tuple[int, int, bytes]:
+        """Read one RCON packet and return its ID, type and raw payload bytes.
+
+        Returns:
+            A tuple of (response_id, packet_type, payload_bytes).
+
+        Raises:
+            RCONConnectionError: If the packet length is outside the allowed range.
+        """
+        length = struct.unpack("<i", self._recv_exact(4))[0]
+        if not self.MIN_PACKET_LENGTH <= length <= self.MAX_PACKET_LENGTH:
+            raise RCONConnectionError(f"Invalid RCON packet length: {length}")
+
+        body = self._recv_exact(length)
+        resp_id, resp_type = struct.unpack("<ii", body[:8])
+        return resp_id, resp_type, body[8:-2]
 
     def _recv_exact(self, byte_count: int) -> bytes:
         """Read exactly the requested number of bytes, preserving buffered data."""
