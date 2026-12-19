@@ -9,8 +9,9 @@ Download the latest build from [Releases](https://github.com/GoobyFRS/Gooby_RCON
 
 ## Project Setup
 
-Gooby_RCON currently provides a Windows Tkinter GUI. Python 3.14 is the
-development version; CI tests and the Windows build use it too.
+Gooby_RCON currently provides a Windows Tkinter GUI (`app.py`) and a terminal
+client (`cli.py`). Python 3.14 is the development version; CI tests and the
+Windows build use it too.
 
 ```powershell
 python -m venv venv
@@ -84,9 +85,85 @@ stored password from the file.
 
 ## Headless Linux Use
 
-Ubuntu Server and other headless systems are not currently supported by the GUI.
-There is no CLI mode yet; headless terminal support is tracked in
-[issue #20](https://github.com/GoobyFRS/Gooby_RCON/issues/20).
+`cli.py` is a terminal client for servers without a desktop. It runs in a
+terminal and needs no Tkinter, display or extra packages. The release
+download is only the Windows GUI, so run the CLI from source.
+
+Set up on Ubuntu Server:
+
+```shell
+sudo apt install git python3
+git clone https://github.com/GoobyFRS/Gooby_RCON.git
+cd Gooby_RCON
+python3 cli.py --host 127.0.0.1
+```
+
+No virtual environment or `requirements.txt` is needed. Those are only for
+building the Windows executable. Python 3.14 is the version used for testing.
+
+Options:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--host` | none, required | Server host name or address |
+| `--port` | 25575 | RCON port |
+| `--timeout` | 10 | Seconds to wait for the server, at most 300 |
+
+Run `python3 cli.py --help` to see the same list in the terminal.
+
+### Interactive Use
+
+Without piped input, the CLI asks for the password without showing it. Then it
+shows a `> ` prompt. On Linux, the arrow keys recall earlier commands. Ctrl+D
+leaves with exit code 0, or 1 if a command failed. Ctrl+C leaves with 130.
+
+Every line is sent to the server as typed. `exit` and `quit` are not local
+commands. On Source servers they can shut the server down.
+
+### Piped Use
+
+Set `GOOBY_RCON_PASSWORD` and send one command per line. This bash example
+reads the password without putting it in shell history:
+
+```shell
+read -rs GOOBY_RCON_PASSWORD && export GOOBY_RCON_PASSWORD
+printf 'list\nsave-all\n' | python3 cli.py --host 127.0.0.1
+unset GOOBY_RCON_PASSWORD
+```
+
+Replies go to stdout. Errors and status lines go to stderr. If the variable is
+not set and there is no terminal to ask on, the CLI exits with code 2.
+
+### Passwords
+
+There is no password option, because other users can see process arguments.
+The CLI does not read or write saved sessions, and it writes no log file.
+Passwords are never printed.
+
+### Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Every command was answered |
+| 1 | A command could not be read or sent |
+| 2 | Invalid options, or no usable password |
+| 3 | Could not connect, or the connection was lost |
+| 4 | The server rejected the password |
+| 130 | Stopped with Ctrl+C |
+
+A server that closes the connection while stopping may give exit code 3, even
+though the stop command ran.
+
+### Tailscale
+
+Use the server's Tailscale name as the host, for example:
+
+```shell
+python3 cli.py --host my-server.example.ts.net
+```
+
+See [Network Security](#network-security) for how to keep RCON inside the
+private network.
 
 ## Network Security
 
