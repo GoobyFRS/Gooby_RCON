@@ -129,19 +129,19 @@ class RCONClient:
 
         Raises:
             RCONConnectionError: For a timeout or any other OSError in the block.
-            RCONError: Re-raised unchanged after the client is closed.
+            BaseException: Any other error is re-raised unchanged after the client is closed.
         """
         try:
             yield
         except TimeoutError as exc:
             self._drop_socket(sock)
             raise RCONConnectionError(timeout_message) from exc
-        except RCONError:
-            self._drop_socket(sock)
-            raise
         except OSError as exc:
             self._drop_socket(sock)
             raise RCONConnectionError(f"Connection to {self.host}:{self.port} failed: {exc}") from exc
+        except BaseException:
+            self._drop_socket(sock)
+            raise
 
     def _drop_socket(self, sock: socket.socket) -> None:
         """Close the client if sock is still its active socket.

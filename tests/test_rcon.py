@@ -12,6 +12,7 @@ from tests.fake_server import FakeRconServer, encode_packet, read_packet
 
 SERVER_HOST = "127.0.0.1"
 PASSWORD = "correct-horse"
+UNENCODABLE_PASSWORD = "\ud800"
 TEST_TIMEOUT_SECONDS = 1.0
 PACKET_AUTH = 3
 PACKET_AUTH_RESPONSE = 2
@@ -264,6 +265,19 @@ class RCONClientTests(unittest.TestCase):
         self.assertEqual(str(raised.exception), LOGIN_TIMEOUT_MESSAGE)
         self.assertNotIn(PASSWORD, str(raised.exception))
         self.assertNotIn(PASSWORD, "\n".join(logs.output))
+
+    def test_unexpected_login_error_closes_client(self):
+        """An error that is not a network failure still closes the client."""
+
+        def handler(connection: socket.socket) -> None:
+            connection.recv(1)
+
+        with FakeRconServer(handler) as server:
+            client = self._make_client(server.port)
+            client.password = UNENCODABLE_PASSWORD
+            with self.assertRaises(UnicodeEncodeError):
+                client.connect()
+            self.assertFalse(client.connected)
 
     def test_empty_response_before_login_result_keeps_replies_in_step(self):
         """Login sent with an empty type 0 packet first still gives each command its own reply."""
