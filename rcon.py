@@ -43,13 +43,16 @@ class RCONClient:
         self.timeout = timeout
         self._sock: socket.socket | None = None
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._sockets_in_use: set[socket.socket] = set()
         self._req_id = 1
         self._recv_buffer = bytearray()
 
     def connect(self) -> None:
         """Open the socket and authenticate with the server.
 
-        The client is closed again if the login fails for any reason.
+        The client is closed again if the login fails for any reason. A socket
+        from an earlier connection is detached and closed here.
 
         Raises:
             RCONConnectionError: If the socket cannot be opened, the login times
@@ -59,21 +62,25 @@ class RCONClient:
         log.info(f"Connecting to {self.host}:{self.port}")
         self._recv_buffer.clear()
         sock = self._open_socket()
-        self._sock = sock
+        self._swap_socket(sock)
         with self._network_guard(sock, LOGIN_TIMEOUT_MESSAGE):
             self._authenticate(sock)
         log.info("RCON authenticated successfully.")
 
     def close(self) -> None:
-        """Shut down and close the active socket. Safe to call more than once.
+        """Detach the active socket and shut it down. Safe to call more than once.
 
-        Takes no lock, so it can run on another thread while a command waits
-        for a reply. Shutting down first wakes that thread's blocked read.
+        Takes no command lock, so it can run on another thread while a command
+        waits for a reply. If a login or command is using the socket, only
+        shutdown happens here, which wakes that thread's blocked read; the
+        operation closes the socket when it ends. Otherwise the socket is closed
+        at once. This method never waits for a command to finish.
         """
-        sock = self._sock
-        self._sock = None
-        if sock is not None:
-            _shutdown_and_close(sock)
+        with self._state_lock:
+            sock = self._sock
+            self._sock = None
+            if sock is not None:
+                _retire_socket(sock, sock in self._sockets_in_use)
         log.info("RCON connection closed.")
 
     @property
@@ -96,9 +103,12 @@ class RCONClient:
         sock = self._sock
         if sock is None:
             raise RCONConnectionError("Not connected.")
-        with self._lock, self._network_guard(sock, COMMAND_TIMEOUT_MESSAGE):
-            request_id = self._send_packet(sock, self.PACKET_COMMAND, cmd)
-            return self._read_response(sock, request_id)
+        with self._lock:
+            if not self._claim_socket(sock):
+                raise RCONConnectionError("Not connected.")
+            with self._network_guard(sock, COMMAND_TIMEOUT_MESSAGE):
+                request_id = self._send_packet(sock, self.PACKET_COMMAND, cmd)
+                return self._read_response(sock, request_id)
 
     def _open_socket(self) -> socket.socket:
         """Open a TCP connection to the server using the client timeout.
@@ -119,17 +129,20 @@ class RCONClient:
 
     @contextmanager
     def _network_guard(self, sock: socket.socket, timeout_message: str) -> Iterator[None]:
-        """Turn network failures in the block into RCONConnectionError and close the client.
+        """Turn network failures in the block into RCONConnectionError and release the socket.
+
+        The socket must already be claimed for this operation. On failure it is
+        detached from the client if it is still the active socket. Whatever
+        happens, the socket is released when the block ends, and closed then
+        unless it is the client's active socket.
 
         Args:
-            sock: The socket the block uses. The client is closed only while it
-                is still the active socket, so a stale operation cannot close a
-                newer connection.
+            sock: The socket the block uses.
             timeout_message: Message used when the block times out.
 
         Raises:
             RCONConnectionError: For a timeout or any other OSError in the block.
-            BaseException: Any other error is re-raised unchanged after the client is closed.
+            BaseException: Any other error is re-raised unchanged after the socket is released.
         """
         try:
             yield
@@ -142,15 +155,67 @@ class RCONClient:
         except BaseException:
             self._drop_socket(sock)
             raise
+        finally:
+            self._release_socket(sock)
+
+    def _swap_socket(self, sock: socket.socket) -> None:
+        """Make sock the active socket and claim it for the login that follows.
+
+        Any previous socket is detached and closed, or only shut down if an
+        operation is still using it.
+
+        Args:
+            sock: The newly opened socket. The caller must run the login under
+                _network_guard right away, which releases the claim.
+        """
+        with self._state_lock:
+            previous = self._sock
+            self._sock = sock
+            self._sockets_in_use.add(sock)
+            if previous is not None:
+                _retire_socket(previous, previous in self._sockets_in_use)
+
+    def _claim_socket(self, sock: socket.socket | None) -> bool:
+        """Mark sock as in use if it is still the active socket.
+
+        Args:
+            sock: The socket captured before the caller waited for the command lock.
+
+        Returns:
+            True if the caller may use sock and must release it. False if the
+            client has since closed or reconnected.
+        """
+        with self._state_lock:
+            if sock is None or self._sock is not sock:
+                return False
+            self._sockets_in_use.add(sock)
+            return True
+
+    def _release_socket(self, sock: socket.socket) -> None:
+        """End one operation's use of sock and close it if it is no longer active.
+
+        Args:
+            sock: The socket the operation used. Only this socket is closed.
+        """
+        with self._state_lock:
+            self._sockets_in_use.discard(sock)
+            if self._sock is not sock:
+                _retire_socket(sock, in_use=False)
 
     def _drop_socket(self, sock: socket.socket) -> None:
-        """Close the client if sock is still its active socket.
+        """Detach sock from the client if it is still the active socket.
+
+        The operation using sock closes it when it ends. A newer connection is
+        never affected.
 
         Args:
             sock: The socket that failed.
         """
-        if self._sock is sock:
-            self.close()
+        with self._state_lock:
+            if self._sock is not sock:
+                return
+            self._sock = None
+        log.info("RCON connection closed.")
 
     def _authenticate(self, sock: socket.socket) -> None:
         """Send the password and read replies until the login result arrives.
@@ -279,13 +344,19 @@ class RCONClient:
         return data
 
 
-def _shutdown_and_close(sock: socket.socket) -> None:
-    """Shut down both directions of a socket, then close it, ignoring OS errors.
+def _retire_socket(sock: socket.socket, in_use: bool) -> None:
+    """Shut a socket down, and close it too unless an operation is still using it.
+
+    A socket that is in use is only shut down. The operation that holds it
+    closes it when it ends, so the blocked read is woken and nothing closes the
+    socket under it. Shutdown does not block. OS errors are ignored.
 
     Args:
-        sock: The socket to shut down and close.
+        sock: The socket to retire.
+        in_use: True if a login or command still holds the socket.
     """
     with suppress(OSError):
         sock.shutdown(socket.SHUT_RDWR)
-    with suppress(OSError):
-        sock.close()
+    if not in_use:
+        with suppress(OSError):
+            sock.close()

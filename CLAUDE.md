@@ -46,7 +46,7 @@ Minecraft Java Edition is the primary target, but Source Engine compatibility mu
 - `MAX_PACKET_LENGTH`, `MAX_RESPONSE_BYTES`, `MAX_RESPONSE_PACKETS` and `MAX_COMMAND_BYTES` bound the reads and the command size. A command over `MAX_COMMAND_BYTES` raises `RCONError` before anything is sent.
 - `connect` reads up to `MAX_AUTH_PACKETS` (4) packets after the auth request and skips any whose type is not 2. Source servers send an empty type 0 packet before the auth result, which this handles.
 - Any socket failure, including a timeout, during `connect` or `command` closes the client and raises `RCONConnectionError`, so the GUI sees it as disconnected. A timed-out command may still have run on the server, and its message says so. Do not reuse a socket after a failure.
-- `close()` takes no lock and may run on another thread while a command waits. It shuts the socket down before closing it, which wakes the blocked read. Each command and login uses its own local socket reference.
+- `close()` never takes `_lock`, so it can run on another thread while a command waits; it takes only the short `_state_lock`, never held during I/O. If a login or command is using the socket, `close()` only shuts it down, which wakes the blocked read, and that operation closes it when it ends. If nothing is using it, `close()` closes it directly. A queued command checks the socket it captured is still active once it gets `_lock`, and fails with `RCONConnectionError` if not. Operations track in-use sockets in a set, so an old operation never closes or affects a newer connection.
 
 ### Settings and files
 
