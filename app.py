@@ -1,27 +1,22 @@
 #!/usr/bin/env python3
 
 import tkinter as tk
-from tkinter import ttk, scrolledtext, messagebox
-import socket
-import struct
-import threading
+from tkinter import scrolledtext, messagebox
 import logging
-import json
-import sys
 import queue
+import sys
+import threading
 import webbrowser
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
-from pathlib import Path
 from typing import Callable
+
+from paths import ICON_FILE, LOG_FILE
+from rcon import RCONAuthError, RCONClient, RCONConnectionError, RCONError
+from settings import MAX_SESSIONS, load_sessions, normalize_settings, save_sessions
 
 WIKI_LINK = str("https://github.com/GoobyFRS/Gooby_RCON/wiki")
 ISSUES_LINK = str("https://github.com/GoobyFRS/Gooby_RCON/issues")
-APP_ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
-ASSET_DIR = Path(getattr(sys, "_MEIPASS", APP_ROOT)) / "assets" if getattr(sys, "frozen", False) else APP_ROOT / "assets"
-LOG_FILE = APP_ROOT / "gooby_rcon.log"
-SETTINGS_FILE = APP_ROOT / "gooby_rcon_settings.json"
-ICON_FILE = ASSET_DIR / "icon.ico"
 
 
 def setup_logging() -> logging.Logger:
@@ -37,200 +32,7 @@ def setup_logging() -> logging.Logger:
     logger.addHandler(handler)
     return logger
 
-log = setup_logging()
-
-# RCON Protocol
-class RCONError(Exception):
-    pass
-
-class RCONAuthError(RCONError):
-    pass
-
-class RCONConnectionError(RCONError):
-    pass
-
-class RCONClient:
-    """Implement the Source-style RCON protocol used by Minecraft servers."""
-    PACKET_AUTH = 3
-    PACKET_AUTH_RESP = 2
-    PACKET_COMMAND = 2
-    PACKET_RESPONSE = 0
-    AUTH_FAIL_ID = -1
-
-    def __init__(self, host: str, port: int, password: str, timeout: float = 10.0):
-        self.host = host
-        self.port = port
-        self.password = password
-        self.timeout = timeout
-        self._sock = None
-        self._lock = threading.Lock()
-        self._req_id = 1
-        self._recv_buffer = bytearray()
-
-    def connect(self) -> None:
-        """Open the socket and authenticate with the server."""
-        log.info(f"Connecting to {self.host}:{self.port}")
-        try:
-            self._sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
-            self._sock.settimeout(self.timeout)
-        except OSError as exc:
-            log.error(f"Connection failed: {exc}")
-            raise RCONConnectionError(f"Cannot connect to {self.host}:{self.port} — {exc}") from exc
-
-        resp_id, resp_type, _ = self._send(self.PACKET_AUTH, self.password)
-        if resp_id == self.AUTH_FAIL_ID or resp_type == self.AUTH_FAIL_ID:
-            log.error("RCON authentication failed — wrong password?")
-            self.close()
-            raise RCONAuthError("Authentication failed. Check your RCON password.")
-        log.info("RCON authenticated successfully.")
-
-    def close(self) -> None:
-        """Close the active socket if it exists."""
-        if self._sock:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-            finally:
-                self._sock = None
-        self._recv_buffer.clear()
-        log.info("RCON connection closed.")
-
-    @property
-    def connected(self) -> bool:
-        """Return whether the socket is currently open."""
-        return self._sock is not None
-
-    def command(self, cmd: str) -> str:
-        """Send a command and return the server response string."""
-        if not self.connected:
-            raise RCONConnectionError("Not connected.")
-        with self._lock:
-            _, _, payload = self._send(self.PACKET_COMMAND, cmd)
-            return payload
-
-    def _next_id(self) -> int:
-        """Return the next request id in a monotonically increasing cycle."""
-        self._req_id = (self._req_id % 0x7FFFFFFF) + 1
-        return self._req_id
-
-    def _send(self, pkt_type: int, payload: str):
-        """Encode a packet, send it, and return the server response."""
-        req_id = self._next_id()
-        encoded = payload.encode("utf-8")
-        data = struct.pack("<ii", req_id, pkt_type) + encoded + b"\x00\x00"
-        self._sock.sendall(struct.pack("<i", len(data)) + data)
-        return self._recv()
-
-    def _recv(self):
-        """Read one Source RCON packet or a fragmented multi-packet response."""
-        packets: list[tuple[int, int, str]] = []
-
-        while True:
-            raw_len = self._recv_exact(4)
-            length = struct.unpack("<i", raw_len)[0]
-            if length < 10:
-                raise RCONConnectionError(f"Invalid RCON packet length: {length}")
-
-            body = self._recv_exact(length)
-            resp_id, resp_type = struct.unpack("<ii", body[:8])
-            payload = body[8:-2].decode("utf-8", errors="replace")
-            packets.append((resp_id, resp_type, payload))
-
-            if length < 4096:
-                break
-
-        if len(packets) == 1:
-            return packets[0]
-
-        resp_id, resp_type, _ = packets[0]
-        combined_payload = "".join(packet_payload for _, _, packet_payload in packets)
-        return resp_id, resp_type, combined_payload
-
-    def _recv_exact(self, byte_count: int) -> bytes:
-        """Read exactly the requested number of bytes, preserving buffered data."""
-        while len(self._recv_buffer) < byte_count:
-            chunk = self._sock.recv(byte_count - len(self._recv_buffer))
-            if not chunk:
-                raise RCONConnectionError("Connection closed by server.")
-            self._recv_buffer.extend(chunk)
-
-        data = bytes(self._recv_buffer[:byte_count])
-        del self._recv_buffer[:byte_count]
-        return data
-
-# Persistent Settings
-DEFAULT_SETTINGS = {
-    "host":         "127.0.0.1",
-    "port":         "25575",
-    "session_name": "My Session",
-    "password":     "",
-}
-MAX_SESSIONS = 5
-
-
-def _normalize_settings(data: dict, session_name: str | None = None) -> dict:
-    """Return one connection profile with supported defaults."""
-    normalized = dict(DEFAULT_SETTINGS)
-    for key, value in data.items():
-        if key == "username" and "session_name" not in data:
-            normalized["session_name"] = value
-        elif key in normalized:
-            normalized[key] = value
-
-    if session_name is not None:
-        normalized["session_name"] = session_name
-    if not normalized.get("session_name"):
-        normalized["session_name"] = DEFAULT_SETTINGS["session_name"]
-    return normalized
-
-
-def load_sessions() -> tuple[list[dict], int]:
-    """Load saved connection profiles and the active profile index."""
-    if SETTINGS_FILE.exists():
-        try:
-            with open(SETTINGS_FILE, "r", encoding="utf-8") as file_handle:
-                data = json.load(file_handle)
-                if not isinstance(data, dict):
-                    return [dict(DEFAULT_SETTINGS)], 0
-
-                raw_sessions = data.get("sessions")
-                if isinstance(raw_sessions, list):
-                    sessions = [
-                        _normalize_settings(item)
-                        for item in raw_sessions[:MAX_SESSIONS]
-                        if isinstance(item, dict)
-                    ]
-                else:
-                    sessions = [_normalize_settings(data)]
-
-                if not sessions:
-                    sessions = [dict(DEFAULT_SETTINGS)]
-
-                active_index = data.get("active_session", 0)
-                if not isinstance(active_index, int):
-                    active_index = 0
-                active_index = max(0, min(active_index, len(sessions) - 1))
-
-                log.debug(f"Settings loaded from {SETTINGS_FILE}")
-                return sessions, active_index
-        except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
-            log.warning(f"Could not load settings: {exc}")
-    return [dict(DEFAULT_SETTINGS)], 0
-
-
-def save_sessions(sessions: list[dict], active_index: int) -> None:
-    """Persist connection profiles and the active profile index."""
-    try:
-        with open(SETTINGS_FILE, "w", encoding="utf-8") as file_handle:
-            json.dump(
-                {"sessions": sessions[:MAX_SESSIONS], "active_session": active_index},
-                file_handle,
-                indent=2,
-            )
-        log.debug(f"Settings saved to {SETTINGS_FILE}")
-    except OSError as exc:
-        log.error(f"Could not save settings: {exc}")
+log = logging.getLogger("gooby_rcon")
 
 # GUI
 MC_BG        = "#1a1a1a"       # deep dark background
@@ -311,7 +113,7 @@ class SessionPickerDialog(tk.Toplevel):
             session = (
                 self._sessions[session_index]
                 if has_session
-                else _normalize_settings({}, f"Session {session_index + 1}")
+                else normalize_settings({}, f"Session {session_index + 1}")
             )
             row_frame = tk.Frame(self._rows_frame, bg=MC_PANEL)
             row_frame.pack(fill="x", pady=3)
@@ -380,7 +182,7 @@ class SessionPickerDialog(tk.Toplevel):
         """Update a profile row after editing."""
         while len(self._sessions) <= session_index:
             self._sessions.append(
-                _normalize_settings({}, f"Session {len(self._sessions) + 1}")
+                normalize_settings({}, f"Session {len(self._sessions) + 1}")
             )
         self._sessions[session_index] = settings
         self._build_rows()
@@ -721,7 +523,7 @@ class GoobyRCON(tk.Tk):
         if session_index < len(self._sessions):
             settings = self._sessions[session_index]
         else:
-            settings = _normalize_settings({}, f"Session {session_index + 1}")
+            settings = normalize_settings({}, f"Session {session_index + 1}")
 
         def on_save(new_settings: dict) -> None:
             picker.update_session(session_index, new_settings)
@@ -953,6 +755,12 @@ class GoobyRCON(tk.Tk):
         self.destroy()
 
 # ── Application Entry Point
-if __name__ == "__main__":
+def main() -> None:
+    """Configure logging and run the Gooby_RCON window."""
+    setup_logging()
     app = GoobyRCON()
     app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
