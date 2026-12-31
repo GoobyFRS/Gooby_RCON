@@ -184,3 +184,7 @@ feature branch -> nightly -> main
 - Releases are published by running the build workflow by hand on `main`. On any
   other branch it only builds the executable.
 - `main` is the release branch; do not merge feature work directly into it.
+
+## License
+
+Gooby_RCON is source-available under the [MIT License with the Commons Clause](LICENSE). You may use it to manage your own servers, change it, and share it for free. You may not sell it, or charge others for hosting or supporting it.
